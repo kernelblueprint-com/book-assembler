@@ -220,6 +220,32 @@ static lb_status apply_config_line(lb_config *config, const char *label,
         return LB_ERR_CONFIG;
     }
 
+    {
+        const unsigned char *cursor = (const unsigned char *)value;
+        for (; *cursor != '\0'; cursor++) {
+            if (*cursor < 0x20 || *cursor == 0x7f) {
+                LB_ERROR_SET(error, LB_ERR_CONFIG,
+                             "%s:%lu: value for '%s' contains a control "
+                             "character", label, line_number, start);
+                return LB_ERR_CONFIG;
+            }
+        }
+    }
+    if (key_index == KEY_LANGUAGE) {
+        const unsigned char *cursor = (const unsigned char *)value;
+        int valid = *cursor != '\0';
+        for (; valid && *cursor != '\0'; cursor++) {
+            valid = (*cursor >= 'a' && *cursor <= 'z')
+                || (*cursor >= 'A' && *cursor <= 'Z')
+                || (*cursor >= '0' && *cursor <= '9') || *cursor == '-';
+        }
+        if (!valid) {
+            LB_ERROR_SET(error, LB_ERR_CONFIG,
+                         "%s:%lu: language '%s' is not a valid language tag",
+                         label, line_number, value);
+            return LB_ERR_CONFIG;
+        }
+    }
     status = apply_setting(config, (config_key)key_index, value, base_directory,
                            error);
     if (status != LB_OK) {
@@ -299,6 +325,13 @@ lb_status lb_config_load(lb_config *config, const char *path, lb_error *error)
         }
 
         line_number++;
+        if (bytes_read > 1024 * 1024) {
+            LB_ERROR_SET(error, LB_ERR_CONFIG,
+                         "%s:%lu: configuration line is too long", path,
+                         line_number);
+            status = LB_ERR_CONFIG;
+            goto fail;
+        }
         status = apply_config_line(config, path, line_number, line,
                                    (size_t)bytes_read, base_directory, seen, error);
         if (status != LB_OK) {

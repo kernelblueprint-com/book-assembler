@@ -1,0 +1,16 @@
+<article class="chapter" id="introduction" data-chapter="1"
+         data-category="Foundations" data-complexity="1">
+  <h1>Introduction</h1>
+  <p class="chapter-description">What the kernel is, and how to read its source.</p>
+
+  <h2 id="overview">Overview</h2>
+  <p>The Linux kernel is a monolithic operating-system kernel. User programs
+  ask it for services through system calls; everything else in this book is
+  about what happens after that boundary is crossed.</p>
+
+  <h2 id="reading-source">Reading the source</h2>
+  <p>Use <code>linuxbook inspect-symbol kmalloc</code> and
+  <code>linuxbook inspect-file mm/slab.c</code> (with
+  <code>kernel_source_dir</code> configured) to explore a kernel tree.</p>
+  <p>Next: <a href="memory-management.html">Memory Management</a>.</p>
+</article>

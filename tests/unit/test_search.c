@@ -67,7 +67,7 @@ int main(void)
 {
     lb_test test;
     lb_error error;
-    char root[] = "/tmp/opencode/lbtest-search-XXXXXX";
+    char root[] = "/tmp/lbtest-search-XXXXXX";
     char chapters[1024];
     char index_path[1024];
     char out[512];

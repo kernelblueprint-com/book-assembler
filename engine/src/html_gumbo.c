@@ -9,6 +9,7 @@
 #include "document.h"
 #include "memory.h"
 #include "string.h"
+#include "vector.h"
 
 static lb_status gumbo_backend_create(void **out_state, lb_error *error)
 {
@@ -21,9 +22,6 @@ static void gumbo_backend_destroy(void *state)
 {
     (void)state;
 }
-
-static lb_status convert_children(const GumboVector *children, lb_node *parent,
-                                  lb_error *error);
 
 /* Build the element's tag name. Caller frees the returned string. */
 static char *gumbo_tag_name(const GumboElement *element, lb_error *error)
@@ -52,105 +50,121 @@ static char *gumbo_tag_name(const GumboElement *element, lb_error *error)
     return name;
 }
 
-static lb_status convert_element(const GumboNode *source, lb_node *parent,
-                                 lb_error *error)
-{
-    const GumboElement *element = &source->v.element;
-    lb_node *node;
-    char *name;
+typedef struct convert_frame {
+    const GumboVector *children;
+    lb_node *parent;
     size_t index;
-    lb_status status;
+} convert_frame;
 
-    name = gumbo_tag_name(element, error);
-    if (name == NULL) {
-        return LB_ERR_ALLOC;
-    }
-    node = lb_node_create_element(name, error);
-    free(name);
-    if (node == NULL) {
-        return LB_ERR_ALLOC;
-    }
-
-    for (index = 0; index < element->attributes.length; index++) {
-        const GumboAttribute *attribute =
-            (const GumboAttribute *)element->attributes.data[index];
-
-        status = lb_node_set_attribute(node, attribute->name, attribute->value,
-                                       error);
-        if (status != LB_OK) {
-            lb_node_free(node);
-            return status;
-        }
-    }
-
-    status = lb_node_append_child(parent, node, error);
-    if (status != LB_OK) {
-        lb_node_free(node);
-        return status;
-    }
-    /* On child-conversion failure the document owns and frees this subtree. */
-    return convert_children(&element->children, node, error);
-}
-
-static lb_status convert_node(const GumboNode *source, lb_node *parent,
-                              lb_error *error)
-{
-    lb_node *node;
-    lb_status status;
-
-    switch (source->type) {
-    case GUMBO_NODE_ELEMENT:
-    case GUMBO_NODE_TEMPLATE:
-        return convert_element(source, parent, error);
-
-    case GUMBO_NODE_TEXT:
-    case GUMBO_NODE_CDATA:
-    case GUMBO_NODE_WHITESPACE: {
-        const char *text = (source->v.text.text != NULL) ? source->v.text.text : "";
-        node = lb_node_create_text(text, strlen(text), error);
-        if (node == NULL) {
-            return LB_ERR_ALLOC;
-        }
-        break;
-    }
-    case GUMBO_NODE_COMMENT: {
-        const char *text = (source->v.text.text != NULL) ? source->v.text.text : "";
-        node = lb_node_create_comment(text, strlen(text), error);
-        if (node == NULL) {
-            return LB_ERR_ALLOC;
-        }
-        break;
-    }
-    case GUMBO_NODE_DOCUMENT:
-        /* Gumbo emits a single document node; nested document nodes do not occur. */
-        return convert_children(&source->v.document.children, parent, error);
-    default:
-        LB_ERROR_SET(error, LB_ERR_INTERNAL,
-                     "Gumbo produced node type %d that this adapter does not know",
-                     (int)source->type);
-        return LB_ERR_INTERNAL;
-    }
-
-    status = lb_node_append_child(parent, node, error);
-    if (status != LB_OK) {
-        lb_node_free(node);
-    }
-    return status;
-}
-
+/*
+ * Iterative conversion with an explicit heap stack: deeply nested markup
+ * must not exhaust the C stack while mirroring the Gumbo tree.
+ */
 static lb_status convert_children(const GumboVector *children, lb_node *parent,
                                   lb_error *error)
 {
-    size_t index;
+    lb_vector stack;
+    lb_status status = LB_OK;
+    convert_frame first;
 
-    for (index = 0; index < children->length; index++) {
-        lb_status status = convert_node((const GumboNode *)children->data[index],
-                                        parent, error);
-        if (status != LB_OK) {
-            return status;
+    lb_vector_init(&stack, sizeof(convert_frame));
+    first.children = children;
+    first.parent = parent;
+    first.index = 0;
+    status = lb_vector_push(&stack, &first, error);
+
+    while (status == LB_OK && stack.length > 0) {
+        convert_frame *frame = lb_vector_at(&stack, stack.length - 1);
+        const GumboNode *source;
+
+        if (frame->index >= frame->children->length) {
+            (void)lb_vector_pop(&stack, NULL, NULL);
+            continue;
+        }
+        source = (const GumboNode *)frame->children->data[frame->index++];
+        switch (source->type) {
+        case GUMBO_NODE_ELEMENT:
+        case GUMBO_NODE_TEMPLATE: {
+            const GumboElement *element = &source->v.element;
+            lb_node *node;
+            char *name = gumbo_tag_name(element, error);
+            size_t attribute;
+
+            if (name == NULL) {
+                status = LB_ERR_ALLOC;
+                break;
+            }
+            node = lb_node_create_element(name, error);
+            free(name);
+            if (node == NULL) {
+                status = LB_ERR_ALLOC;
+                break;
+            }
+            for (attribute = 0; attribute < element->attributes.length;
+                 attribute++) {
+                const GumboAttribute *attr =
+                    (const GumboAttribute *)element->attributes.data[attribute];
+                status = lb_node_set_attribute(node, attr->name, attr->value,
+                                               error);
+                if (status != LB_OK) {
+                    break;
+                }
+            }
+            if (status == LB_OK) {
+                status = lb_node_append_child(frame->parent, node, error);
+            }
+            if (status != LB_OK) {
+                lb_node_free(node);
+                break;
+            }
+            {
+                convert_frame child_frame;
+                child_frame.children = &element->children;
+                child_frame.parent = node;
+                child_frame.index = 0;
+                status = lb_vector_push(&stack, &child_frame, error);
+            }
+            break;
+        }
+        case GUMBO_NODE_TEXT:
+        case GUMBO_NODE_CDATA:
+        case GUMBO_NODE_WHITESPACE:
+        case GUMBO_NODE_COMMENT: {
+            const char *text =
+                (source->v.text.text != NULL) ? source->v.text.text : "";
+            lb_node *node = (source->type == GUMBO_NODE_COMMENT)
+                                ? lb_node_create_comment(text, strlen(text),
+                                                         error)
+                                : lb_node_create_text(text, strlen(text),
+                                                      error);
+            if (node == NULL) {
+                status = LB_ERR_ALLOC;
+                break;
+            }
+            status = lb_node_append_child(frame->parent, node, error);
+            if (status != LB_OK) {
+                lb_node_free(node);
+            }
+            break;
+        }
+        case GUMBO_NODE_DOCUMENT: {
+            convert_frame child_frame;
+            child_frame.children = &source->v.document.children;
+            child_frame.parent = frame->parent;
+            child_frame.index = 0;
+            status = lb_vector_push(&stack, &child_frame, error);
+            break;
+        }
+        default:
+            LB_ERROR_SET(error, LB_ERR_INTERNAL,
+                         "Gumbo produced node type %d that this adapter "
+                         "does not know", (int)source->type);
+            status = LB_ERR_INTERNAL;
+            break;
         }
     }
-    return LB_OK;
+    lb_vector_free(&stack);
+    return status;
 }
 
 static lb_status gumbo_backend_parse(void *state, const char *input,

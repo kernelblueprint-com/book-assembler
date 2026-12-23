@@ -53,7 +53,7 @@ int main(void)
 {
     lb_test test;
     lb_error error;
-    char root[] = "/tmp/opencode/lbtest-kernel-XXXXXX";
+    char root[] = "/tmp/lbtest-kernel-XXXXXX";
     char include[1024];
     char sample[1024];
     char found_file[1024];

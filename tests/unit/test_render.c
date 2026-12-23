@@ -83,7 +83,7 @@ int main(void)
 {
     lb_test test;
     lb_error error;
-    char root[] = "/tmp/opencode/lbtest-render-XXXXXX";
+    char root[] = "/tmp/lbtest-render-XXXXXX";
     char book[1024];
     char chapters[2048];
     char out[2048];

@@ -15,6 +15,8 @@ _linuxbook_commands() {
         'chapter:Render one chapter as a standalone page'
         'inspect-symbol:Find a kernel symbol in kernel_source_dir'
         'inspect-file:List symbols in one kernel source/header file'
+        'new-chapter:Scaffold a new chapter file'
+        'stats:Chapter/category/word statistics'
         'version:Show the linuxbook version'
         'help:Show help, optionally for one command'
     )
@@ -57,6 +59,11 @@ _linuxbook() {
                     ;;
                 search)
                     _message 'search query'
+                    ;;
+                new-chapter)
+                    _arguments '--category[chapter category]:category:' \
+                               '--complexity[complexity 1-5]:complexity:(1 2 3 4 5)' \
+                               '--prerequisites[prerequisite chapter ids]:ids:'
                     ;;
                 inspect-symbol)
                     _message 'C identifier'

@@ -17,7 +17,7 @@ BINDIR ?= $(PREFIX)/bin
 MANDIR ?= $(PREFIX)/share/man
 BASHCOMPLETIONDIR ?= $(PREFIX)/share/bash-completion/completions
 ZSHCOMPLETIONDIR ?= $(PREFIX)/share/zsh/site-functions
-VERSION := 0.1.0
+VERSION := 0.2.0
 SANITIZE ?=
 
 BUILD_DIR ?= build
@@ -80,7 +80,7 @@ TEST_BINS := $(patsubst tests/unit/%.c,$(TEST_BIN_DIR)/%,$(TEST_SRCS))
 
 .DEFAULT_GOAL := all
 .DELETE_ON_ERROR:
-.PHONY: all clean distclean test install uninstall build-book validate toc index
+.PHONY: all clean distclean test install uninstall build-book validate toc index example
 
 all: $(BIN)
 
@@ -133,6 +133,10 @@ toc: $(BIN)
 
 index: $(BIN)
 	"$(BIN)" --config "$(CONFIG)" index
+
+# Build the shipped example book into examples/example-out/.
+example: $(BIN)
+	"$(BIN)" --config examples/example-book/book.conf build
 
 install: $(BIN)
 	$(INSTALL) -d "$(DESTDIR)$(BINDIR)"

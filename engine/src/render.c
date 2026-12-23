@@ -2,6 +2,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "document.h"
 #include "file.h"
@@ -9,6 +10,7 @@
 #include "metadata.h"
 #include "path.h"
 #include "search.h"
+#include "vector.h"
 
 static int name_is(const char *name, const char *expected)
 {
@@ -114,122 +116,189 @@ static int is_raw_text_element(const char *name)
     return name_is(name, "script") || name_is(name, "style");
 }
 
-static lb_status serialize_children(const lb_node *node, lb_string *out,
-                                    lb_error *error);
+/* Comment text must not be able to terminate the comment early. */
+static lb_status append_comment_text(lb_string *out, const char *text,
+                                     lb_error *error)
+{
+    const char *cursor = (text != NULL) ? text : "";
 
+    while (*cursor != '\0') {
+        if (cursor[0] == '-' && cursor[1] == '-') {
+            lb_status status = lb_string_append(out, "- -", error);
+            if (status != LB_OK) {
+                return status;
+            }
+            cursor += 2;
+        } else {
+            lb_status status = lb_string_append_char(out, *cursor, error);
+            if (status != LB_OK) {
+                return status;
+            }
+            cursor++;
+        }
+    }
+    return LB_OK;
+}
+
+/* Raw-text (script/style) content must not close its own element early. */
+static lb_status append_raw_text(lb_string *out, const char *element,
+                                const char *text, lb_error *error)
+{
+    const char *cursor = (text != NULL) ? text : "";
+    size_t name_length = strlen(element);
+
+    while (*cursor != '\0') {
+        if (cursor[0] == '<' && cursor[1] == '/'
+            && strncasecmp(cursor + 2, element, name_length) == 0) {
+            lb_status status = lb_string_append(out, "<\\/", error);
+            if (status != LB_OK) {
+                return status;
+            }
+            cursor += 2;
+        } else {
+            lb_status status = lb_string_append_char(out, *cursor, error);
+            if (status != LB_OK) {
+                return status;
+            }
+            cursor++;
+        }
+    }
+    return LB_OK;
+}
+
+typedef struct serialize_frame {
+    const lb_node *node;
+    const lb_node *next_child;
+    int opened;
+} serialize_frame;
+
+/* Iterative serializer: deeply nested input cannot exhaust the C stack. */
 static lb_status serialize_node(const lb_node *node, lb_string *out,
                                 lb_error *error)
 {
-    lb_status status;
-    const lb_node *child;
+    lb_vector stack;
+    lb_status status = LB_OK;
+    serialize_frame first;
 
     if (node == NULL) {
         return LB_OK;
     }
+    lb_vector_init(&stack, sizeof(serialize_frame));
+    first.node = node;
+    first.next_child = NULL;
+    first.opened = 0;
+    status = lb_vector_push(&stack, &first, error);
 
-    switch (node->type) {
-    case LB_NODE_DOCUMENT:
-        return serialize_children(node, out, error);
+    while (status == LB_OK && stack.length > 0) {
+        serialize_frame *frame = lb_vector_at(&stack, stack.length - 1);
+        const lb_node *current = frame->node;
 
-    case LB_NODE_TEXT:
-        return append_escaped(out, (node->text != NULL) ? node->text : "", 0,
-                              error);
-
-    case LB_NODE_COMMENT:
-        status = lb_string_append(out, "<!--", error);
-        if (status == LB_OK) {
-            status = lb_string_append(out,
-                                      (node->text != NULL) ? node->text : "",
-                                      error);
-        }
-        if (status == LB_OK) {
-            status = lb_string_append(out, "-->", error);
-        }
-        return status;
-
-    case LB_NODE_ELEMENT: {
-        size_t index;
-        int raw;
-
-        status = lb_string_append_char(out, '<', error);
-        if (status == LB_OK) {
-            status = lb_string_append(out,
-                                      (node->name != NULL) ? node->name : "div",
-                                      error);
-        }
-        for (index = 0; status == LB_OK && index < node->attribute_count;
-             index++) {
-            status = lb_string_append_char(out, ' ', error);
-            if (status == LB_OK) {
-                status = lb_string_append(out, node->attributes[index].name,
-                                          error);
-            }
-            if (status == LB_OK) {
-                status = lb_string_append(out, "=\"", error);
-            }
-            if (status == LB_OK) {
-                status = append_escaped(out, node->attributes[index].value, 1,
-                                        error);
-            }
-            if (status == LB_OK) {
-                status = lb_string_append_char(out, '"', error);
-            }
-        }
-        if (status != LB_OK) {
-            return status;
-        }
-        if (is_void_element(node->name)) {
-            return lb_string_append(out, ">", error);
-        }
-        status = lb_string_append_char(out, '>', error);
-        if (status != LB_OK) {
-            return status;
-        }
-
-        raw = is_raw_text_element(node->name);
-        if (raw) {
-            for (child = node->first_child; child != NULL;
-                 child = child->next_sibling) {
-                status = lb_string_append(
-                    out, (child->text != NULL) ? child->text : "", error);
-                if (status != LB_OK) {
-                    return status;
+        if (!frame->opened) {
+            frame->opened = 1;
+            frame->next_child = current->first_child;
+            switch (current->type) {
+            case LB_NODE_DOCUMENT:
+                break;
+            case LB_NODE_TEXT:
+                status = append_escaped(
+                    out, (current->text != NULL) ? current->text : "", 0, error);
+                (void)lb_vector_pop(&stack, NULL, NULL);
+                continue;
+            case LB_NODE_COMMENT:
+                status = lb_string_append(out, "<!--", error);
+                if (status == LB_OK) {
+                    status = append_comment_text(out, current->text, error);
                 }
+                if (status == LB_OK) {
+                    status = lb_string_append(out, "-->", error);
+                }
+                (void)lb_vector_pop(&stack, NULL, NULL);
+                continue;
+            case LB_NODE_ELEMENT: {
+                size_t index;
+                const char *name =
+                    (current->name != NULL) ? current->name : "div";
+
+                status = lb_string_append_char(out, '<', error);
+                if (status == LB_OK) {
+                    status = lb_string_append(out, name, error);
+                }
+                for (index = 0;
+                     status == LB_OK && index < current->attribute_count;
+                     index++) {
+                    status = lb_string_append_char(out, ' ', error);
+                    if (status == LB_OK) {
+                        status = lb_string_append(
+                            out, current->attributes[index].name, error);
+                    }
+                    if (status == LB_OK) {
+                        status = lb_string_append(out, "=\"", error);
+                    }
+                    if (status == LB_OK) {
+                        status = append_escaped(
+                            out, current->attributes[index].value, 1, error);
+                    }
+                    if (status == LB_OK) {
+                        status = lb_string_append_char(out, '"', error);
+                    }
+                }
+                if (status == LB_OK && is_void_element(name)) {
+                    status = lb_string_append(out, ">", error);
+                    (void)lb_vector_pop(&stack, NULL, NULL);
+                    continue;
+                }
+                if (status == LB_OK) {
+                    status = lb_string_append_char(out, '>', error);
+                }
+                if (status == LB_OK && is_raw_text_element(name)) {
+                    const lb_node *child;
+                    for (child = current->first_child; child != NULL;
+                         child = child->next_sibling) {
+                        status = append_raw_text(
+                            out, name,
+                            (child->text != NULL) ? child->text : "", error);
+                        if (status != LB_OK) {
+                            break;
+                        }
+                    }
+                    frame->next_child = NULL;
+                }
+                break;
             }
-        } else {
-            status = serialize_children(node, out, error);
+            default:
+                (void)lb_vector_pop(&stack, NULL, NULL);
+                continue;
+            }
             if (status != LB_OK) {
-                return status;
+                break;
             }
         }
 
-        status = lb_string_append(out, "</", error);
-        if (status == LB_OK) {
-            status = lb_string_append(out, node->name, error);
+        if (frame->next_child != NULL) {
+            serialize_frame child_frame;
+            child_frame.node = frame->next_child;
+            child_frame.next_child = NULL;
+            child_frame.opened = 0;
+            frame->next_child = frame->next_child->next_sibling;
+            status = lb_vector_push(&stack, &child_frame, error);
+            continue;
         }
-        if (status == LB_OK) {
-            status = lb_string_append_char(out, '>', error);
-        }
-        return status;
-    }
-    default:
-        return LB_OK;
-    }
-}
 
-static lb_status serialize_children(const lb_node *node, lb_string *out,
-                                    lb_error *error)
-{
-    const lb_node *child;
-    lb_status status;
-
-    for (child = node->first_child; child != NULL; child = child->next_sibling) {
-        status = serialize_node(child, out, error);
-        if (status != LB_OK) {
-            return status;
+        if (current->type == LB_NODE_ELEMENT) {
+            status = lb_string_append(out, "</", error);
+            if (status == LB_OK) {
+                status = lb_string_append(
+                    out, (current->name != NULL) ? current->name : "div",
+                    error);
+            }
+            if (status == LB_OK) {
+                status = lb_string_append_char(out, '>', error);
+            }
         }
+        (void)lb_vector_pop(&stack, NULL, NULL);
     }
-    return LB_OK;
+    lb_vector_free(&stack);
+    return status;
 }
 
 lb_status lb_node_serialize(const lb_node *node, lb_string *out, lb_error *error)
@@ -722,6 +791,87 @@ static lb_status write_page(const char *path, const lb_string *content,
                              lb_string_length(content), error);
 }
 
+
+static int valid_output_slug(const char *text)
+{
+    const unsigned char *cursor = (const unsigned char *)text;
+
+    if (text == NULL || text[0] == '\0') {
+        return 0;
+    }
+    for (; *cursor != '\0'; cursor++) {
+        if (!((*cursor >= 'a' && *cursor <= 'z')
+              || (*cursor >= '0' && *cursor <= '9') || *cursor == '-'
+              || *cursor == '_')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int path_is_within(const char *path, const char *directory)
+{
+    size_t length = strlen(directory);
+
+    if (strcmp(path, directory) == 0) {
+        return 1;
+    }
+    if (length == 1 && directory[0] == '/') {
+        return path[0] == '/';
+    }
+    return strncmp(path, directory, length) == 0 && path[length] == '/';
+}
+
+/*
+ * The build must be safe even when a caller skipped validation: chapter ids
+ * become file names (a "../" id would write outside the output tree),
+ * duplicate ids would silently overwrite each other, and an output tree
+ * inside the source tree would clobber the authored index/chapters.
+ */
+static lb_status check_build_inputs(const lb_config *config,
+                                    const lb_chapter_list *list,
+                                    lb_error *error)
+{
+    size_t index;
+
+    if (config->output_dir == NULL || config->output_dir[0] != '/') {
+        LB_ERROR_SET(error, LB_ERR_INVALID_ARGUMENT,
+                     "output_dir must be an absolute path");
+        return LB_ERR_INVALID_ARGUMENT;
+    }
+    if (list->source_dir != NULL
+        && (path_is_within(config->output_dir, list->source_dir)
+            || path_is_within(list->source_dir, config->output_dir))) {
+        LB_ERROR_SET(error, LB_ERR_INVALID_ARGUMENT,
+                     "output_dir '%s' must not overlap source_dir '%s'",
+                     config->output_dir, list->source_dir);
+        return LB_ERR_INVALID_ARGUMENT;
+    }
+    for (index = 0; index < list->chapters.length; index++) {
+        const lb_chapter *chapter = lb_chapter_list_at(list, index);
+        size_t other;
+
+        if (!valid_output_slug(chapter->id)) {
+            LB_ERROR_SET(error, LB_ERR_PARSE,
+                         "chapter id '%s' is not safe to use as an output "
+                         "file name; run validate first",
+                         (chapter->id != NULL) ? chapter->id : "(missing)");
+            return LB_ERR_PARSE;
+        }
+        for (other = 0; other < index; other++) {
+            const lb_chapter *previous = lb_chapter_list_at(list, other);
+            if (previous->id != NULL && strcmp(previous->id, chapter->id) == 0) {
+                LB_ERROR_SET(error, LB_ERR_PARSE,
+                             "duplicate chapter id '%s' would overwrite "
+                             "another chapter page; run validate first",
+                             chapter->id);
+                return LB_ERR_PARSE;
+            }
+        }
+    }
+    return LB_OK;
+}
+
 lb_status lb_book_build(const lb_config *config, const lb_chapter_list *list,
                         size_t *out_chapters, lb_error *error)
 {
@@ -749,7 +899,10 @@ lb_status lb_book_build(const lb_config *config, const lb_chapter_list *list,
     lb_string_init(&page);
     lb_search_index_init(&search);
 
-    status = lb_mkdir_p(config->output_dir, error);
+    status = check_build_inputs(config, list, error);
+    if (status == LB_OK) {
+        status = lb_mkdir_p(config->output_dir, error);
+    }
     if (status == LB_OK) {
         status = lb_path_resolve(config->output_dir, "chapters", &chapters_dir,
                                  error);

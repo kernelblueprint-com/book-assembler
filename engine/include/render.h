@@ -53,7 +53,9 @@ lb_status lb_render_index_page(const lb_chapter_list *list,
 /*
  * Write the complete standalone publication into config->output_dir:
  * index.html, toc.html, chapters/<name>.html, assets/css/main.css and
- * search-index.tsv. `list` must already be validated successfully.
+ * search-index.tsv. Callers should validate first; the build additionally
+ * refuses unsafe/duplicate chapter ids and an output tree overlapping the
+ * source tree, and writes files atomically, skipping unchanged outputs.
  * *out_chapters receives the number of chapter pages written (optional).
  */
 lb_status lb_book_build(const lb_config *config, const lb_chapter_list *list,

@@ -1,13 +1,13 @@
 # Bash completion for linuxbook.
 # Install as $(PREFIX)/share/bash-completion/completions/linuxbook or source it.
 
-_linuxbook_commands="config build validate toc index search chapter inspect-symbol inspect-file version help"
+_linuxbook_commands="config build validate toc index search chapter inspect-symbol inspect-file new-chapter stats version help"
 _linuxbook_global_options="--config --help --version -h -V"
 
 _linuxbook_completions()
 {
     local cur prev word
-    local commands="config build validate toc index search chapter inspect-symbol inspect-file version help"
+    local commands="config build validate toc index search chapter inspect-symbol inspect-file new-chapter stats version help"
 
     cur=${COMP_WORDS[COMP_CWORD]}
     prev=${COMP_WORDS[COMP_CWORD-1]}
@@ -61,6 +61,9 @@ _linuxbook_completions()
             ;;
         chapter)
             COMPREPLY=($(compgen -f -- "$cur"))
+            ;;
+        new-chapter)
+            COMPREPLY=($(compgen -W "--category --complexity --prerequisites" -- "$cur"))
             ;;
         inspect-symbol)
             COMPREPLY=()

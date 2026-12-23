@@ -1,0 +1,17 @@
+<article class="chapter" id="memory-management" data-chapter="2"
+         data-category="Memory" data-complexity="3"
+         data-prerequisites="introduction"
+         data-kernel-symbol="kmalloc" data-kernel-file="mm/slab.c">
+  <h1>Memory Management</h1>
+  <p class="chapter-description">Pages, zones, and the allocators built on them.</p>
+
+  <h2 id="pages">Pages</h2>
+  <p>Physical memory is managed in fixed-size pages. The page allocator hands
+  out contiguous runs of pages; higher-level allocators subdivide them.</p>
+
+  <h2 id="allocators">Allocators</h2>
+  <p><code>kmalloc</code> serves small allocations from slab caches. Virtual
+  memory mappings are described by page tables, which the hardware walks on
+  every access that misses the TLB.</p>
+  <p>Back to the <a href="introduction.html#overview">introduction overview</a>.</p>
+</article>

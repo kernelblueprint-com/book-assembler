@@ -6,8 +6,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "document.h"
+#include "file.h"
 #include "html_parser.h"
 #include "memory.h"
 #include "string.h"
@@ -71,7 +73,9 @@ static lb_status add_posting(lb_search_index *index, const char *term,
         lb_search_posting *existing = lb_vector_at(&index->postings, i);
         if (strcmp(existing->term, term) == 0
             && strcmp(existing->chapter_id, chapter_id) == 0) {
-            existing->count++;
+            if (existing->count < SIZE_MAX) {
+                existing->count++;
+            }
             return LB_OK;
         }
     }
@@ -149,26 +153,48 @@ static int index_skip_element(const lb_node *node)
 static lb_status index_node_text(lb_search_index *index, const char *chapter_id,
                                  const lb_node *node, lb_error *error)
 {
-    const lb_node *child;
-    lb_status status;
+    lb_vector stack;
+    lb_status status = LB_OK;
 
     if (node == NULL) {
         return LB_OK;
     }
-    if (node->type == LB_NODE_TEXT) {
-        return index_text(index, chapter_id,
-                          (node->text != NULL) ? node->text : "", error);
-    }
-    if (node->type == LB_NODE_COMMENT || index_skip_element(node)) {
-        return LB_OK;
-    }
-    for (child = node->first_child; child != NULL; child = child->next_sibling) {
-        status = index_node_text(index, chapter_id, child, error);
-        if (status != LB_OK) {
-            return status;
+    lb_vector_init(&stack, sizeof(const lb_node *));
+    status = lb_vector_push(&stack, &node, error);
+    while (status == LB_OK && stack.length > 0) {
+        const lb_node *current = NULL;
+        const lb_node *child;
+        lb_vector children;
+        size_t child_index;
+
+        (void)lb_vector_pop(&stack, &current, NULL);
+        if (current->type == LB_NODE_TEXT) {
+            status = index_text(index, chapter_id,
+                                (current->text != NULL) ? current->text : "",
+                                error);
+            continue;
         }
+        if (current->type == LB_NODE_COMMENT || index_skip_element(current)) {
+            continue;
+        }
+        lb_vector_init(&children, sizeof(const lb_node *));
+        for (child = current->first_child; child != NULL;
+             child = child->next_sibling) {
+            if (lb_vector_push(&children, &child, error) != LB_OK) {
+                status = LB_ERR_ALLOC;
+                break;
+            }
+        }
+        for (child_index = children.length; status == LB_OK && child_index > 0; child_index--) {
+            const lb_node **slot = lb_vector_at(&children, child_index - 1);
+            if (slot != NULL) {
+                status = lb_vector_push(&stack, slot, error);
+            }
+        }
+        lb_vector_free(&children);
     }
-    return LB_OK;
+    lb_vector_free(&stack);
+    return status;
 }
 
 static int compare_postings(const void *left, const void *right)
@@ -258,17 +284,18 @@ lb_status lb_search_index_build(const lb_chapter_list *list,
     return status;
 }
 
-static lb_status write_field(FILE *file, const char *value, lb_error *error)
+static lb_status append_field(lb_string *out, const char *value,
+                              lb_error *error)
 {
     const char *cursor;
 
-    for (cursor = value; *cursor != '\0'; cursor++) {
-        char out = (*cursor == '\t' || *cursor == '\n' || *cursor == '\r')
-                       ? ' '
-                       : *cursor;
-        if (fputc(out, file) == EOF) {
-            LB_ERROR_SET(error, LB_ERR_IO, "cannot write search index");
-            return LB_ERR_IO;
+    for (cursor = (value != NULL) ? value : ""; *cursor != '\0'; cursor++) {
+        char byte = (*cursor == '\t' || *cursor == '\n' || *cursor == '\r')
+                        ? ' '
+                        : *cursor;
+        lb_status status = lb_string_append_char(out, byte, error);
+        if (status != LB_OK) {
+            return status;
         }
     }
     return LB_OK;
@@ -277,7 +304,7 @@ static lb_status write_field(FILE *file, const char *value, lb_error *error)
 lb_status lb_search_index_write(const lb_search_index *index, const char *path,
                                 lb_error *error)
 {
-    FILE *file;
+    lb_string out;
     size_t i;
     lb_status status = LB_OK;
 
@@ -286,75 +313,64 @@ lb_status lb_search_index_write(const lb_search_index *index, const char *path,
                      "search index and path must not be NULL");
         return LB_ERR_INVALID_ARGUMENT;
     }
-    file = fopen(path, "wb");
-    if (file == NULL) {
-        LB_ERROR_SET(error, LB_ERR_IO, "cannot open search index '%s' for writing",
-                     path);
-        return LB_ERR_IO;
-    }
-    if (fputs("# linuxbook-search-index 1\n", file) == EOF) {
-        status = LB_ERR_IO;
-    }
+    lb_string_init(&out);
+    status = lb_string_append(&out, "# linuxbook-search-index 1\n", error);
     for (i = 0; status == LB_OK && i < index->chapters.length; i++) {
         const lb_search_chapter *chapter =
             lb_vector_at_const(&index->chapters, i);
-        if (fputs("C\t", file) == EOF) {
-            status = LB_ERR_IO;
-            break;
-        }
-        status = write_field(file, chapter->id, error);
-        if (status == LB_OK && fputc('\t', file) == EOF) {
-            status = LB_ERR_IO;
+        status = lb_string_append(&out, "C\t", error);
+        if (status == LB_OK) {
+            status = append_field(&out, chapter->id, error);
         }
         if (status == LB_OK) {
-            status = write_field(file, chapter->title, error);
-        }
-        if (status == LB_OK && fputc('\t', file) == EOF) {
-            status = LB_ERR_IO;
+            status = lb_string_append_char(&out, '\t', error);
         }
         if (status == LB_OK) {
-            status = write_field(file, chapter->url, error);
+            status = append_field(&out, chapter->title, error);
         }
-        if (status == LB_OK && fputc('\n', file) == EOF) {
-            status = LB_ERR_IO;
+        if (status == LB_OK) {
+            status = lb_string_append_char(&out, '\t', error);
+        }
+        if (status == LB_OK) {
+            status = append_field(&out, chapter->url, error);
+        }
+        if (status == LB_OK) {
+            status = lb_string_append_char(&out, '\n', error);
         }
     }
     for (i = 0; status == LB_OK && i < index->postings.length; i++) {
         const lb_search_posting *posting =
             lb_vector_at_const(&index->postings, i);
-        if (fputs("T\t", file) == EOF) {
-            status = LB_ERR_IO;
-            break;
-        }
-        status = write_field(file, posting->term, error);
-        if (status == LB_OK && fputc('\t', file) == EOF) {
-            status = LB_ERR_IO;
+        status = lb_string_append(&out, "T\t", error);
+        if (status == LB_OK) {
+            status = append_field(&out, posting->term, error);
         }
         if (status == LB_OK) {
-            status = write_field(file, posting->chapter_id, error);
+            status = lb_string_append_char(&out, '\t', error);
         }
-        if (status == LB_OK && fprintf(file, "\t%zu\n", posting->count) < 0) {
-            status = LB_ERR_IO;
+        if (status == LB_OK) {
+            status = append_field(&out, posting->chapter_id, error);
+        }
+        if (status == LB_OK) {
+            status = lb_string_append_format(&out, error, "\t%zu\n",
+                                             posting->count);
         }
     }
-    if (status == LB_OK && fclose(file) != 0) {
-        status = LB_ERR_IO;
-    } else if (status != LB_OK) {
-        (void)fclose(file);
+    if (status == LB_OK) {
+        status = lb_file_write_all(path, lb_string_cstr(&out),
+                                   lb_string_length(&out), error);
     }
-    if (status != LB_OK && error != NULL && error->code == LB_OK) {
-        LB_ERROR_SET(error, LB_ERR_IO, "cannot write search index '%s'", path);
-    }
+    lb_string_free(&out);
     return status;
 }
 
 lb_status lb_search_index_read(const char *path, lb_search_index *index,
                                lb_error *error)
 {
-    FILE *file;
-    char *line = NULL;
-    size_t capacity = 0;
-    ssize_t length;
+    char *data = NULL;
+    size_t length = 0;
+    size_t offset = 0;
+    unsigned long line_number = 0;
     lb_status status = LB_OK;
 
     if (path == NULL || index == NULL) {
@@ -365,32 +381,73 @@ lb_status lb_search_index_read(const char *path, lb_search_index *index,
     lb_search_index_free(index);
     lb_search_index_init(index);
 
-    file = fopen(path, "rb");
-    if (file == NULL) {
-        LB_ERROR_SET(error, LB_ERR_NOT_FOUND,
-                     "no search index at '%s' (run 'linuxbook index' or 'linuxbook build' first)",
-                     path);
-        return LB_ERR_NOT_FOUND;
-    }
-
-    line = NULL;
-    capacity = 0;
-    length = getline(&line, &capacity, file);
-    if (length < 0 || strncmp(line, "# linuxbook-search-index 1", 26) != 0) {
-        status = LB_ERR_PARSE;
-        LB_ERROR_SET(error, LB_ERR_PARSE, "'%s' is not a linuxbook search index",
-                     path);
-    }
-
-    while (status == LB_OK && (length = getline(&line, &capacity, file)) >= 0) {
-        char *fields[4];
-        int count = 0;
-        char *cursor = line;
-
-        while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r')) {
-            line[--length] = '\0';
+    status = lb_file_read_all(path, &data, &length, error);
+    if (status != LB_OK) {
+        /* Preserve the friendly not-found diagnostic for the common case. */
+        struct stat info;
+        if (stat(path, &info) != 0) {
+            LB_ERROR_SET(error, LB_ERR_NOT_FOUND,
+                         "no search index at '%s' (run 'linuxbook index' or "
+                         "'linuxbook build' first)", path);
+            return LB_ERR_NOT_FOUND;
         }
-        while (count < 4) {
+        return status;
+    }
+    if (memchr(data, '\0', length) != NULL) {
+        LB_ERROR_SET(error, LB_ERR_PARSE,
+                     "search index '%s' contains a NUL byte", path);
+        free(data);
+        return LB_ERR_PARSE;
+    }
+
+    while (status == LB_OK && offset <= length) {
+        size_t line_start = offset;
+        size_t line_length;
+        char *line;
+        char *fields[5];
+        int count = 0;
+        char *cursor;
+
+        while (offset < length && data[offset] != '\n') {
+            offset++;
+        }
+        line_length = offset - line_start;
+        if (offset < length) {
+            offset++; /* consume newline */
+        } else if (line_length == 0) {
+            break;
+        }
+        line_number++;
+        if (line_length > 0 && data[line_start + line_length - 1] == '\r') {
+            line_length--;
+        }
+        if (line_length > 1024 * 1024) {
+            LB_ERROR_SET(error, LB_ERR_PARSE,
+                         "search index '%s':%lu: line too long", path,
+                         line_number);
+            status = LB_ERR_PARSE;
+            break;
+        }
+        line = lb_strndup(data + line_start, line_length, error);
+        if (line == NULL) {
+            status = LB_ERR_ALLOC;
+            break;
+        }
+        if (line_number == 1) {
+            if (strcmp(line, "# linuxbook-search-index 1") != 0) {
+                LB_ERROR_SET(error, LB_ERR_PARSE,
+                             "'%s' is not a linuxbook search index", path);
+                status = LB_ERR_PARSE;
+            }
+            free(line);
+            continue;
+        }
+        if (line[0] == '\0') {
+            free(line);
+            continue;
+        }
+        cursor = line;
+        while (count < 5) {
             fields[count++] = cursor;
             cursor = strchr(cursor, '\t');
             if (cursor == NULL) {
@@ -398,31 +455,62 @@ lb_status lb_search_index_read(const char *path, lb_search_index *index,
             }
             *cursor++ = '\0';
         }
-        if (length == 0) {
-            continue;
-        }
-        if (count == 4 && fields[0][0] == 'C') {
+        if (count == 4 && strcmp(fields[0], "C") == 0 && fields[1][0] != '\0') {
             lb_search_chapter chapter;
+            size_t existing;
+            int duplicate = 0;
+
+            for (existing = 0; existing < index->chapters.length; existing++) {
+                const lb_search_chapter *seen =
+                    lb_vector_at_const(&index->chapters, existing);
+                if (strcmp(seen->id, fields[1]) == 0) {
+                    duplicate = 1;
+                    break;
+                }
+            }
+            if (duplicate) {
+                LB_ERROR_SET(error, LB_ERR_PARSE,
+                             "search index '%s':%lu: duplicate chapter '%s'",
+                             path, line_number, fields[1]);
+                status = LB_ERR_PARSE;
+                free(line);
+                break;
+            }
             chapter.id = lb_strdup(fields[1], error);
             chapter.title = lb_strdup(fields[2], error);
             chapter.url = lb_strdup(fields[3], error);
-            if (chapter.id == NULL || chapter.title == NULL || chapter.url == NULL
+            if (chapter.id == NULL || chapter.title == NULL
+                || chapter.url == NULL
                 || lb_vector_push(&index->chapters, &chapter, error) != LB_OK) {
                 free(chapter.id);
                 free(chapter.title);
                 free(chapter.url);
                 status = LB_ERR_ALLOC;
-                break;
             }
-        } else if (count == 4 && fields[0][0] == 'T') {
+        } else if (count == 4 && strcmp(fields[0], "T") == 0
+                   && fields[1][0] != '\0' && fields[2][0] != '\0') {
             lb_search_posting posting;
-            char *end = NULL;
-            unsigned long long value = strtoull(fields[3], &end, 10);
+            const char *digits = fields[3];
+            unsigned long long value = 0;
+            int valid = digits[0] != '\0';
 
-            if (end == fields[3] || *end != '\0' || value == 0) {
-                status = LB_ERR_PARSE;
+            for (; valid && *digits != '\0'; digits++) {
+                if (*digits < '0' || *digits > '9') {
+                    valid = 0;
+                    break;
+                }
+                if (value > (18446744073709551615ULL - 9ULL) / 10ULL) {
+                    valid = 0;
+                    break;
+                }
+                value = value * 10ULL + (unsigned long long)(*digits - '0');
+            }
+            if (!valid || value == 0 || value > (unsigned long long)SIZE_MAX) {
                 LB_ERROR_SET(error, LB_ERR_PARSE,
-                             "malformed posting in search index '%s'", path);
+                             "search index '%s':%lu: malformed posting count",
+                             path, line_number);
+                status = LB_ERR_PARSE;
+                free(line);
                 break;
             }
             posting.term = lb_strdup(fields[1], error);
@@ -433,20 +521,24 @@ lb_status lb_search_index_read(const char *path, lb_search_index *index,
                 free(posting.term);
                 free(posting.chapter_id);
                 status = LB_ERR_ALLOC;
-                break;
             }
-        } else if (count > 0) {
-            status = LB_ERR_PARSE;
+        } else {
             LB_ERROR_SET(error, LB_ERR_PARSE,
-                         "malformed record in search index '%s'", path);
+                         "search index '%s':%lu: malformed record", path,
+                         line_number);
+            status = LB_ERR_PARSE;
+        }
+        free(line);
+        if (offset >= length && line_length == 0) {
+            break;
         }
     }
-    if (status == LB_OK && ferror(file)) {
-        status = LB_ERR_IO;
-        LB_ERROR_SET(error, LB_ERR_IO, "cannot read search index '%s'", path);
+    if (status == LB_OK && line_number == 0) {
+        LB_ERROR_SET(error, LB_ERR_PARSE,
+                     "'%s' is not a linuxbook search index", path);
+        status = LB_ERR_PARSE;
     }
-    free(line);
-    (void)fclose(file);
+    free(data);
     if (status != LB_OK) {
         lb_search_index_free(index);
         lb_search_index_init(index);
@@ -508,12 +600,23 @@ lb_status lb_search_query(const lb_search_index *index, const char *query,
             start++;
         }
         if (status == LB_OK) {
-            char *copy = lb_strdup(lb_string_cstr(&term), error);
-            if (copy == NULL) {
-                status = LB_ERR_ALLOC;
-            } else if (lb_vector_push(&terms, &copy, error) != LB_OK) {
-                free(copy);
-                status = LB_ERR_ALLOC;
+            size_t existing;
+            int duplicate = 0;
+            for (existing = 0; existing < terms.length; existing++) {
+                char *const *seen = lb_vector_at_const(&terms, existing);
+                if (strcmp(*seen, lb_string_cstr(&term)) == 0) {
+                    duplicate = 1;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                char *copy = lb_strdup(lb_string_cstr(&term), error);
+                if (copy == NULL) {
+                    status = LB_ERR_ALLOC;
+                } else if (lb_vector_push(&terms, &copy, error) != LB_OK) {
+                    free(copy);
+                    status = LB_ERR_ALLOC;
+                }
             }
         }
         lb_string_free(&term);
@@ -532,6 +635,12 @@ lb_status lb_search_query(const lb_search_index *index, const char *query,
         size_t *score_data = (size_t *)scores.data;
         unsigned char *coverage;
 
+        if (terms.length != 0
+            && index->chapters.length > SIZE_MAX / terms.length) {
+            LB_ERROR_SET(error, LB_ERR_ALLOC, "search query is too large");
+            status = LB_ERR_ALLOC;
+            goto done;
+        }
         coverage = lb_calloc(index->chapters.length * terms.length, 1, error);
         if (coverage == NULL && index->chapters.length * terms.length > 0) {
             status = LB_ERR_ALLOC;
@@ -558,7 +667,13 @@ lb_status lb_search_query(const lb_search_index *index, const char *query,
                         }
                     }
                     if (contributes) {
-                        score_data[c] += posting->count;
+                        /* Saturate below the SIZE_MAX "already emitted"
+                         * sentinel used by the ranking loop. */
+                        if (score_data[c] > SIZE_MAX - 1 - posting->count) {
+                            score_data[c] = SIZE_MAX - 1;
+                        } else {
+                            score_data[c] += posting->count;
+                        }
                     }
                     break;
                 }

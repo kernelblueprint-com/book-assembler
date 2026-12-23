@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "memory.h"
+#include "vector.h"
 
 static int ascii_lower(int value)
 {
@@ -34,6 +35,27 @@ static int is_space(char value)
         || value == '\f';
 }
 
+/* Element/attribute names are serialized verbatim, so they must never carry
+ * characters that could break out of the tag (whitespace, quotes, '=', '/',
+ * '>', control bytes). Gumbo-produced names always pass; this guards the
+ * public construction API. */
+static int valid_markup_name(const char *name)
+{
+    const unsigned char *cursor = (const unsigned char *)name;
+
+    if (name == NULL || name[0] == '\0') {
+        return 0;
+    }
+    for (; *cursor != '\0'; cursor++) {
+        if (*cursor <= ' ' || *cursor == '"' || *cursor == '\''
+            || *cursor == '=' || *cursor == '/' || *cursor == '>'
+            || *cursor == '<' || *cursor == '`' || *cursor == 0x7f) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static lb_node *node_allocate(lb_node_type type, lb_error *error)
 {
     lb_node *node = lb_calloc(1, sizeof(*node), error);
@@ -53,9 +75,10 @@ lb_node *lb_node_create_element(const char *name, lb_error *error)
 {
     lb_node *node;
 
-    if (name == NULL || name[0] == '\0') {
+    if (!valid_markup_name(name)) {
         LB_ERROR_SET(error, LB_ERR_INVALID_ARGUMENT,
-                     "element name must not be empty");
+                     "element name '%s' is not a valid tag name",
+                     (name != NULL) ? name : "(null)");
         return NULL;
     }
     node = node_allocate(LB_NODE_ELEMENT, error);
@@ -107,6 +130,33 @@ lb_node *lb_node_create_comment(const char *text, size_t length, lb_error *error
 void lb_node_free(lb_node *node)
 {
     lb_node *root = node;
+
+    /* Detach from the parent/sibling chain first so freeing a subtree that
+     * is still linked cannot leave dangling pointers behind. */
+    if (node != NULL && node->parent != NULL) {
+        lb_node *parent = node->parent;
+        lb_node *sibling;
+        if (parent->first_child == node) {
+            parent->first_child = node->next_sibling;
+        } else {
+            for (sibling = parent->first_child; sibling != NULL;
+                 sibling = sibling->next_sibling) {
+                if (sibling->next_sibling == node) {
+                    sibling->next_sibling = node->next_sibling;
+                    break;
+                }
+            }
+        }
+        if (parent->last_child == node) {
+            parent->last_child = NULL;
+            for (sibling = parent->first_child; sibling != NULL;
+                 sibling = sibling->next_sibling) {
+                parent->last_child = sibling;
+            }
+        }
+        node->parent = NULL;
+        node->next_sibling = NULL;
+    }
     lb_node *current = node;
 
     while (current != NULL) {
@@ -167,10 +217,15 @@ lb_status lb_node_append_child(lb_node *parent, lb_node *child, lb_error *error)
                      "child node must be detached before appending");
         return LB_ERR_INVALID_ARGUMENT;
     }
-    if (child == parent) {
-        LB_ERROR_SET(error, LB_ERR_INVALID_ARGUMENT,
-                     "a node cannot be its own child");
-        return LB_ERR_INVALID_ARGUMENT;
+    {
+        const lb_node *ancestor;
+        for (ancestor = parent; ancestor != NULL; ancestor = ancestor->parent) {
+            if (ancestor == child) {
+                LB_ERROR_SET(error, LB_ERR_INVALID_ARGUMENT,
+                             "appending would create a cycle in the tree");
+                return LB_ERR_INVALID_ARGUMENT;
+            }
+        }
     }
 
     child->parent = parent;
@@ -189,8 +244,8 @@ lb_status lb_node_set_attribute(lb_node *node, const char *name, const char *val
     size_t index;
     char *value_copy;
 
-    if (node == NULL || node->type != LB_NODE_ELEMENT || name == NULL
-        || name[0] == '\0' || value == NULL) {
+    if (node == NULL || node->type != LB_NODE_ELEMENT
+        || !valid_markup_name(name) || value == NULL) {
         LB_ERROR_SET(error, LB_ERR_INVALID_ARGUMENT,
                      "attributes require an element, a name, and a value");
         return LB_ERR_INVALID_ARGUMENT;
@@ -293,35 +348,63 @@ static int node_matches(const lb_node *node, const char *tag, const char *class_
     return 1;
 }
 
-static lb_node *find_first_recursive(lb_node *node, const char *tag,
+/* Iterative pre-order walk: deeply nested (malformed) input must not be
+ * able to exhaust the C stack. The explicit stack grows on the heap. */
+static lb_node *find_first_iterative(lb_node *root, const char *tag,
                                      const char *class_name)
 {
-    lb_node *child;
+    lb_vector stack;
+    lb_node *found = NULL;
 
-    if (node == NULL) {
+    if (root == NULL) {
         return NULL;
     }
-    if (node_matches(node, tag, class_name)) {
-        return node;
+    lb_vector_init(&stack, sizeof(lb_node *));
+    if (lb_vector_push(&stack, &root, NULL) != LB_OK) {
+        lb_vector_free(&stack);
+        return NULL;
     }
-    for (child = node->first_child; child != NULL; child = child->next_sibling) {
-        lb_node *found = find_first_recursive(child, tag, class_name);
-        if (found != NULL) {
-            return found;
+    while (stack.length > 0) {
+        lb_node *node = NULL;
+        lb_node *child;
+        lb_vector children;
+        size_t index;
+
+        (void)lb_vector_pop(&stack, &node, NULL);
+        if (node_matches(node, tag, class_name)) {
+            found = node;
+            break;
         }
+        /* Push children reversed so document order is preserved. */
+        lb_vector_init(&children, sizeof(lb_node *));
+        for (child = node->first_child; child != NULL;
+             child = child->next_sibling) {
+            if (lb_vector_push(&children, &child, NULL) != LB_OK) {
+                break;
+            }
+        }
+        for (index = children.length; index > 0; index--) {
+            lb_node **slot = lb_vector_at(&children, index - 1);
+            if (slot != NULL
+                && lb_vector_push(&stack, slot, NULL) != LB_OK) {
+                break;
+            }
+        }
+        lb_vector_free(&children);
     }
-    return NULL;
+    lb_vector_free(&stack);
+    return found;
 }
 
 lb_node *lb_node_find_first(lb_node *root, const char *tag, const char *class_name)
 {
-    return find_first_recursive(root, tag, class_name);
+    return find_first_iterative(root, tag, class_name);
 }
 
 const lb_node *lb_node_find_first_const(const lb_node *root, const char *tag,
                                         const char *class_name)
 {
-    return find_first_recursive((lb_node *)root, tag, class_name);
+    return find_first_iterative((lb_node *)root, tag, class_name);
 }
 
 static int is_skipped_text_element(const lb_node *node)
@@ -331,33 +414,62 @@ static int is_skipped_text_element(const lb_node *node)
         || ascii_equal_ignore_case(node->name, "template");
 }
 
-static lb_status append_text_recursive(const lb_node *node, lb_string *out,
+typedef struct text_frame {
+    const lb_node *node;
+    int entered;
+} text_frame;
+
+static lb_status append_text_iterative(const lb_node *root, lb_string *out,
                                        lb_error *error)
 {
-    const lb_node *child;
-    lb_status status;
+    lb_vector stack;
+    lb_status status = LB_OK;
+    text_frame first;
 
-    if (node == NULL) {
-        return LB_OK;
-    }
-    if (node->type == LB_NODE_TEXT) {
-        return lb_string_append_n(out, (node->text != NULL) ? node->text : "",
-                                  (node->text != NULL) ? strlen(node->text) : 0,
-                                  error);
-    }
-    if (node->type == LB_NODE_COMMENT) {
-        return LB_OK;
-    }
-    if (node->type == LB_NODE_ELEMENT && is_skipped_text_element(node)) {
-        return LB_OK;
-    }
-    for (child = node->first_child; child != NULL; child = child->next_sibling) {
-        status = append_text_recursive(child, out, error);
-        if (status != LB_OK) {
-            return status;
+    lb_vector_init(&stack, sizeof(text_frame));
+    first.node = root;
+    first.entered = 0;
+    status = lb_vector_push(&stack, &first, error);
+    while (status == LB_OK && stack.length > 0) {
+        text_frame frame;
+        const lb_node *child;
+        lb_vector children;
+        size_t index;
+
+        (void)lb_vector_pop(&stack, &frame, NULL);
+        if (frame.node == NULL || frame.node->type == LB_NODE_COMMENT) {
+            continue;
         }
+        if (frame.node->type == LB_NODE_TEXT) {
+            status = lb_string_append_n(
+                out, (frame.node->text != NULL) ? frame.node->text : "",
+                (frame.node->text != NULL) ? strlen(frame.node->text) : 0,
+                error);
+            continue;
+        }
+        if (frame.node->type == LB_NODE_ELEMENT
+            && is_skipped_text_element(frame.node)) {
+            continue;
+        }
+        lb_vector_init(&children, sizeof(const lb_node *));
+        for (child = frame.node->first_child; child != NULL;
+             child = child->next_sibling) {
+            if (lb_vector_push(&children, &child, error) != LB_OK) {
+                status = LB_ERR_ALLOC;
+                break;
+            }
+        }
+        for (index = children.length; status == LB_OK && index > 0; index--) {
+            const lb_node **slot = lb_vector_at(&children, index - 1);
+            text_frame next;
+            next.node = (slot != NULL) ? *slot : NULL;
+            next.entered = 0;
+            status = lb_vector_push(&stack, &next, error);
+        }
+        lb_vector_free(&children);
     }
-    return LB_OK;
+    lb_vector_free(&stack);
+    return status;
 }
 
 lb_status lb_node_text_content(const lb_node *root, lb_string *out, lb_error *error)
@@ -367,7 +479,7 @@ lb_status lb_node_text_content(const lb_node *root, lb_string *out, lb_error *er
                      "text content requires a root node and output string");
         return LB_ERR_INVALID_ARGUMENT;
     }
-    return append_text_recursive(root, out, error);
+    return append_text_iterative(root, out, error);
 }
 
 lb_html_document *lb_html_document_create(lb_error *error)

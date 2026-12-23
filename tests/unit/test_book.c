@@ -86,7 +86,7 @@ int main(void)
     lb_error error;
     lb_chapter_list list;
     lb_diagnostic_list diagnostics;
-    char root[] = "/tmp/opencode/lbtest-book-XXXXXX";
+    char root[] = "/tmp/lbtest-book-XXXXXX";
     char book[1024];
     char other[1024];
     char empty[1024];
@@ -158,9 +158,11 @@ int main(void)
 
     lb_diagnostic_list_init(&diagnostics);
     LB_TEST_CHECK(&test, lb_book_validate(&list, &diagnostics, &error) == LB_OK);
+    /* No errors; the intro chapter has no description, which warns. */
     LB_TEST_CHECK(&test, diagnostics.error_count == 0
-                         && diagnostics.warning_count == 0);
-    LB_TEST_CHECK(&test, diagnostics.items.length == 0);
+                         && diagnostics.warning_count == 1);
+    LB_TEST_CHECK(&test, diagnostics.items.length == 1);
+    LB_TEST_CHECK(&test, has_message(&diagnostics, "chapter-description"));
 
     /* Loading again replaces the previous contents without leaking. */
     LB_TEST_CHECK(&test, lb_chapter_list_load(&list, book, &error) == LB_OK);
@@ -215,7 +217,9 @@ int main(void)
         const lb_diagnostic *diagnostic = lb_vector_at_const(&diagnostics.items, i);
         LB_TEST_CHECK(&test, diagnostic->source != NULL
                              && diagnostic->message != NULL
-                             && diagnostic->severity == LB_DIAGNOSTIC_ERROR);
+                             && (diagnostic->severity == LB_DIAGNOSTIC_ERROR
+                                 || diagnostic->severity
+                                        == LB_DIAGNOSTIC_WARNING));
     }
     LB_TEST_CHECK(&test, lb_book_validate(NULL, &diagnostics, &error) == LB_ERR_INVALID_ARGUMENT);
 

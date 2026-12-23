@@ -1,4 +1,4 @@
-.TH LINUXBOOK 1 "December 2026" "linuxbook 0.1.0" "User Commands"
+.TH LINUXBOOK 1 "December 2026" "linuxbook 0.2.0" "User Commands"
 .SH NAME
 linuxbook \- pure C publishing engine and kernel source inspector for a Linux internals book
 .SH SYNOPSIS
@@ -92,7 +92,9 @@ suffix.
 List recognized symbols in one C source or header file under
 .B kernel_source_dir.
 .I KERNEL_PATH
-may be absolute or relative to the kernel source directory. Output lines are
+is relative to the kernel source directory (an absolute path is accepted
+only when it still lies inside it; ".." escapes and symlinks pointing out
+are refused). Output lines are
 line number, kind, and name separated by tabs.
 .TP
 .BR inspect\-symbol " " SYMBOL
@@ -107,6 +109,17 @@ for occurrences of the C identifier
 Output lines are
 .IR file : line ": " kind,
 where kind is one of macro, tag, declaration, function, or reference.
+.TP
+.BR new\-chapter " " CHAPTER_ID " " TITLE " [--category " CATEGORY "] [--complexity " 1\-5 "] [--prerequisites " ID,ID "]"
+Scaffold
+.IR source_dir /chapters/NN-CHAPTER_ID.html
+with the chapter metadata contract and section skeleton. NN is one past the
+highest existing numeric filename prefix. An existing chapter id or file is
+refused, never overwritten. The title and category are HTML-escaped.
+.TP
+.B stats
+Print chapter count, total words, prerequisite edges, missing descriptions,
+complexity distribution, and per-category chapter counts.
 .TP
 .B version
 Print the program version.

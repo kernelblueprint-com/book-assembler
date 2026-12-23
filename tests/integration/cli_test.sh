@@ -324,6 +324,41 @@ expect_stderr_contains "inspect-symbol arity diagnostic" "wrong number of argume
 expect_status 1 "failed command loads config first" -- "$BIN" --config "$WORK/missing.conf" build
 expect_stderr_contains "missing config reported before the command runs" "cannot open configuration"
 
+
+# --- new-chapter scaffolding and stats ------------------------------------
+NEWBOOK="$WORK/newbook"
+mkdir -p "$NEWBOOK"
+cat >"$NEWBOOK/book.conf" <<'EOF'
+title = Scaffold Book
+source_dir = .
+output_dir = ../newbook-out
+EOF
+
+expect_status 0 "new-chapter creates the first chapter" -- "$BIN" --config "$NEWBOOK/book.conf" new-chapter intro "Introduction" --category Foundations --complexity 1
+expect_stdout_contains "new-chapter reports the created file" "01-intro.html"
+if [ ! -f "$NEWBOOK/chapters/01-intro.html" ]; then
+    fail "new-chapter did not create chapters/01-intro.html"
+fi
+expect_status 0 "new-chapter numbers the next chapter" -- "$BIN" --config "$NEWBOOK/book.conf" new-chapter memory "Memory & Pages" --category Memory --complexity 3 --prerequisites intro
+expect_stdout_contains "second chapter is numbered 02" "02-memory.html"
+if ! grep -Fq 'Memory &amp; Pages' "$NEWBOOK/chapters/02-memory.html"; then
+    fail "new-chapter did not escape the title"
+fi
+expect_status 1 "new-chapter refuses a duplicate id" -- "$BIN" --config "$NEWBOOK/book.conf" new-chapter intro "Again"
+expect_stderr_contains "duplicate id diagnostic" "already exists"
+expect_status 2 "new-chapter rejects a bad slug" -- "$BIN" --config "$NEWBOOK/book.conf" new-chapter "../evil" "Evil"
+expect_status 0 "scaffolded book validates" -- "$BIN" --config "$NEWBOOK/book.conf" validate
+expect_status 0 "scaffolded book builds" -- "$BIN" --config "$NEWBOOK/book.conf" build
+expect_status 0 "stats reports the book" -- "$BIN" --config "$NEWBOOK/book.conf" stats
+expect_stdout_contains "stats chapter count" "chapters = 2"
+expect_stdout_contains "stats category count" "category[Memory] = 1"
+
+# inspect-file must stay inside the kernel tree
+expect_status 1 "inspect-file refuses parent escape" -- "$BIN" --config "$BOOK/book.conf" inspect-file ../custom.conf
+expect_stderr_contains "escape diagnostic" "outside kernel_source_dir"
+expect_status 1 "inspect-file refuses absolute path outside tree" -- "$BIN" --config "$BOOK/book.conf" inspect-file /etc/hostname
+expect_stderr_contains "absolute escape diagnostic" "outside kernel_source_dir"
+
 # --- Default configuration shipped with the repository --------------------
 if [ -f book/book.conf ]; then
     expect_status 0 "default book config loads" -- "$BIN" config

@@ -8,9 +8,11 @@ CSS3. Make orchestrates builds and tests.
 **Current status: the engine systems are complete and tested. No book chapters
 are authored yet.** Per the current scope, this repository contains the
 publishing and analysis systems only: there is no book content under
-`book/chapters/`, and no claims are made that a complete book exists. The
-pipeline is exercised with temporary fixture books in the tests. See
+`book/chapters/`, and no claims are made that a complete book exists. A
+two-chapter example book under `examples/example-book/` exercises the full
+pipeline (`make example`), and the tests use temporary fixture books. See
 [Current limitations](#current-limitations) and [Writing book sources](#writing-book-sources).
+The 2026-12-23 audit round is recorded in [`AUDIT.md`](AUDIT.md).
 
 ## Quick start
 
@@ -20,7 +22,7 @@ A standards-aware HTML5 parser, Gumbo, is vendored under `third_party/gumbo/`.
 
 ```sh
 make                 # build build/bin/linuxbook
-make test            # 13 unit suites + CLI integration tests
+make test            # 14 unit suites + CLI integration tests
 ./build/bin/linuxbook version
 ./build/bin/linuxbook config
 ```
@@ -57,8 +59,10 @@ found. Point `source_dir` (or `--config`) at a book directory containing
 | `linuxbook search QUERY` | Search the generated index; every query word must match by case-insensitive prefix. |
 | `linuxbook chapter CHAPTER_ID` | Render one chapter (by id, filename, or id without suffix) as a complete HTML page on stdout. |
 | `linuxbook inspect-symbol SYMBOL` | Recursively scan `kernel_source_dir` for occurrences of a C identifier. |
-| `linuxbook inspect-file KERNEL_PATH` | List recognized symbols in one kernel `.c`/`.h` file. |
-| `linuxbook version` | Print `linuxbook 0.1.0`. |
+| `linuxbook inspect-file KERNEL_PATH` | List recognized symbols in one kernel `.c`/`.h` file (must stay inside `kernel_source_dir`). |
+| `linuxbook new-chapter ID TITLE [--category C] [--complexity 1-5] [--prerequisites ID,ID]` | Scaffold `chapters/NN-ID.html` with the metadata contract and section skeleton; refuses duplicate ids. |
+| `linuxbook stats` | Chapter/word/prerequisite/complexity/category statistics. |
+| `linuxbook version` | Print `linuxbook 0.2.0`. |
 | `linuxbook help [COMMAND]` | Print general or per-command help. |
 
 Global options: `--config PATH`, `--config=PATH`, `-h`, `--help`, `-V`,
@@ -202,8 +206,7 @@ Unit tests are standalone C executables under `tests/unit/`, built against
 | `test_render.c` | 41 | Escaping, page shell, chapter navigation, TOC text/page, full build output, generated search index. |
 | `test_search.c` | 35 | Index construction, script exclusion, prefix queries, multi-term coverage, ranking, persistence. |
 | `test_kernel.c` | 41 | Macro/tag/typedef/function extraction, comment/string skipping, recursive symbol lookup, error paths. |
-
-Total: **620 unit checks**. `tests/integration/cli_test.sh` drives the built
+| `test_audit.c` | 65 | Audit regressions: deep nesting, traversal ids, symlink/atomic writes, strict search parsing, prerequisite cycles, unsafe markup. | `tests/integration/cli_test.sh` drives the built
 binary as a black box against temporary fixture books and kernel trees: config
 handling, usage errors, validation success/failure, TOC, indexing, search,
 build output files, per-chapter rendering, analyzer commands, and config
@@ -306,7 +309,15 @@ problem in one pass and exits 1 if any error exists:
 - `data-complexity` is `1`–`5` when present;
 - every prerequisite names an existing chapter and not itself;
 - element `id` values are unique within each document (chapters and index);
-- same-document `href="#fragment"` links resolve to an existing id.
+- same-document `href="#fragment"` links resolve to an existing id;
+- cross-chapter links (`other.html`, `chapters/other.html`,
+  `../chapters/other.html`, optionally with `#fragment`) resolve;
+- the prerequisite graph has no cycles.
+
+Warnings (they do not fail validation) cover missing chapter descriptions,
+duplicate titles, inline event handlers, `javascript:`/`vbscript:`/
+`data:text/html` URLs, `<script>`/embed elements published as authored,
+`<img>` without alt text, and heading-level skips.
 
 Diagnostics use `linuxbook: error: <source>: <message>` and source is the
 chapter filename (or the index path).
@@ -449,6 +460,9 @@ kernel_source_dir --> kernel_analyzer.c (lexical C scanner)
 ├── LICENSE
 ├── Makefile
 ├── .gitignore
+├── AUDIT.md                        # 2026-12-23 audit record
+├── examples/
+│   └── example-book/               # two-chapter example (make example)
 ├── docs/
 │   └── linuxbook.1                 # manual page
 ├── completions/
@@ -541,9 +555,10 @@ kernel_source_dir --> kernel_analyzer.c (lexical C scanner)
   syntax highlighting, MathML/LaTeX processing, diagram rendering, or asset
   pipeline. Raw `<script>`/`<style>` elements in chapter content are serialized
   as authored.
-- **Validation scope.** Only metadata, ids, same-document fragment links, and
-  prerequisites are checked. Cross-file links, external URLs, image paths,
-  heading hierarchy, and duplicate titles are not validated.
+- **Validation scope.** Metadata, ids, same-document and cross-chapter
+  fragment links, prerequisites (including cycles), and publish-time
+  hazards are checked. External URLs and image/asset paths are not
+  validated, and assets are not copied by the build.
 - **Search is lexical.** Prefix matching over lower-cased ASCII words; no
   stemming, stop-word removal, phrase queries, ranking normalization, or
   Unicode case folding. Non-ASCII words are split at non-ASCII bytes.

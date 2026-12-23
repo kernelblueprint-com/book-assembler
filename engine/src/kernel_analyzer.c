@@ -1,3 +1,6 @@
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+
 #include "kernel_analyzer.h"
 
 #include <dirent.h>
@@ -6,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -366,7 +370,7 @@ static const char *function_kind_at(const lb_vector *tokens, size_t index,
         return NULL;
     }
     if (previous != NULL
-        && (token_is(previous, ".") || token_is(previous, "->")
+        && (token_is(previous, ".") || token_is(previous, ">")
             || token_is(previous, "(") || token_is(previous, ",")
             || token_is(previous, "=") || token_is(previous, "return"))) {
         return NULL;
@@ -374,6 +378,32 @@ static const char *function_kind_at(const lb_vector *tokens, size_t index,
     close = matching_paren(tokens, index + 1);
     if (close == SIZE_MAX) {
         return NULL;
+    }
+    /* Skip trailing attribute/asm groups: int f(void) __printf(1, 2);
+     * int g(void) __attribute__((noreturn)) { ... } */
+    for (;;) {
+        const c_token *trailer = token_at(tokens, close + 1);
+        if (token_is(trailer, "__attribute__") || token_is(trailer, "__attribute")
+            || token_is(trailer, "__asm__") || token_is(trailer, "asm")
+            || token_is(trailer, "__printf") || token_is(trailer, "__scanf")
+            || token_is(trailer, "__must_check")
+            || token_is(trailer, "__noreturn")
+            || token_is(trailer, "__cold") || token_is(trailer, "__hot")
+            || token_is(trailer, "__pure") || token_is(trailer, "__const")
+            || token_is(trailer, "const") || token_is(trailer, "__restrict")) {
+            const c_token *open = token_at(tokens, close + 2);
+            if (token_is(open, "(")) {
+                size_t trailer_close = matching_paren(tokens, close + 2);
+                if (trailer_close == SIZE_MAX) {
+                    return NULL;
+                }
+                close = trailer_close;
+            } else {
+                close = close + 1;
+            }
+            continue;
+        }
+        break;
     }
     after = token_at(tokens, close + 1);
     if (token_is(after, "{")) {
@@ -565,6 +595,35 @@ lb_status lb_kernel_inspect_file(const char *kernel_source_dir, const char *path
         status = lb_path_resolve(kernel_source_dir, path, &resolved, error);
     }
     if (status == LB_OK) {
+        /* The inspected file must stay inside the kernel tree: relative
+         * ".." escapes, absolute paths elsewhere, and symlinks pointing
+         * out are all refused (realpath resolves every component). */
+        char *root_real = realpath(kernel_source_dir, NULL);
+        char *file_real = realpath(resolved, NULL);
+        if (root_real == NULL || file_real == NULL) {
+            LB_ERROR_SET(error, LB_ERR_NOT_FOUND,
+                         "kernel source file '%s' not found", resolved);
+            status = LB_ERR_NOT_FOUND;
+        } else {
+            size_t root_length = strlen(root_real);
+            int inside = strncmp(file_real, root_real, root_length) == 0
+                && (file_real[root_length] == '/'
+                    || file_real[root_length] == '\0');
+            if (!inside) {
+                LB_ERROR_SET(error, LB_ERR_INVALID_ARGUMENT,
+                             "'%s' is outside kernel_source_dir '%s'",
+                             path, kernel_source_dir);
+                status = LB_ERR_INVALID_ARGUMENT;
+            } else {
+                free(resolved);
+                resolved = file_real;
+                file_real = NULL;
+            }
+        }
+        free(root_real);
+        free(file_real);
+    }
+    if (status == LB_OK) {
         status = lb_file_is_regular(resolved, &is_regular, error);
     }
     if (status == LB_OK && !is_regular) {
@@ -593,6 +652,7 @@ lb_status lb_kernel_inspect_file(const char *kernel_source_dir, const char *path
 /* ---- inspect-symbol ---------------------------------------------------- */
 
 typedef struct scan_context {
+    size_t depth;
     const char *symbol;
     const char *label;
     FILE *stream;
@@ -755,7 +815,16 @@ static lb_status scan_path_recursive(const char *path, scan_context *context)
         return LB_ERR_IO;
     }
     if (S_ISDIR(info.st_mode)) {
-        return scan_directory(path, context);
+        lb_status dir_status;
+        if (context->depth >= 64) {
+            LB_ERROR_SET(context->error, LB_ERR_IO,
+                         "directory nesting under '%s' is too deep", path);
+            return LB_ERR_IO;
+        }
+        context->depth++;
+        dir_status = scan_directory(path, context);
+        context->depth--;
+        return dir_status;
     }
     if (!S_ISREG(info.st_mode) || !has_source_suffix(path)) {
         return LB_OK;
@@ -815,6 +884,7 @@ lb_status lb_kernel_inspect_symbol(const char *kernel_source_dir,
     if (status != LB_OK) {
         return status;
     }
+    context.depth = 0;
     context.symbol = symbol;
     context.label = "";
     context.stream = stream;

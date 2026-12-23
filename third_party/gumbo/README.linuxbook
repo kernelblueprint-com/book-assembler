@@ -1,0 +1,7 @@
+Source: https://github.com/google/gumbo-parser
+Commit: 6fd66040a8eecdb1359a6de221f3f9325cf52ba6
+License: Apache-2.0 (see COPYING)
+
+The files in this directory are an unmodified snapshot of the gumbo-parser
+"src" directory. They are compiled with relaxed warnings because this is
+third-party code; linuxbook engine code remains under the strict project flags.

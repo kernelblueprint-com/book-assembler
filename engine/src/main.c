@@ -2,9 +2,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "chapter.h"
 #include "config.h"
 #include "error.h"
+#include "file.h"
 #include "html_parser.h"
+#include "kernel_analyzer.h"
+#include "memory.h"
+#include "path.h"
+#include "render.h"
+#include "search.h"
+#include "validation.h"
 
 #ifndef LINUXBOOK_VERSION
 #define LINUXBOOK_VERSION "0.1.0"
@@ -13,8 +21,7 @@
 enum exit_code {
     EXIT_CODE_OK = 0,
     EXIT_CODE_FAILURE = 1,
-    EXIT_CODE_USAGE = 2,
-    EXIT_CODE_UNAVAILABLE = 3
+    EXIT_CODE_USAGE = 2
 };
 
 typedef struct cli_options {
@@ -26,28 +33,19 @@ typedef struct command_spec {
     const char *arguments; /* synopsis fragment, shown in usage */
     int min_args;
     int max_args;
-    const char *unavailable_reason; /* NULL when implemented in this milestone */
 } command_spec;
 
 static const command_spec command_specs[] = {
-    {"config", "", 0, 0, NULL},
-    {"build", "", 0, 0,
-     "document loading and publishing arrive in Milestone 2"},
-    {"validate", "", 0, 0,
-     "document validation arrives in Milestone 3"},
-    {"toc", "", 0, 0,
-     "table-of-contents generation arrives in Milestone 3"},
-    {"index", "", 0, 0,
-     "search-index generation arrives in Milestone 3"},
-    {"search", "QUERY", 1, 1,
-     "search requires the generated index from Milestone 3"},
-    {"chapter", "CHAPTER_ID", 1, 1,
-     "chapter rendering arrives in Milestone 3"},
-    {"inspect-symbol", "SYMBOL", 1, 1,
-     "kernel source analysis arrives in Milestone 4"},
-    {"inspect-file", "KERNEL_PATH", 1, 1,
-     "kernel source analysis arrives in Milestone 4"},
-    {"version", "", 0, 0, NULL}
+    {"config", "", 0, 0},
+    {"build", "", 0, 0},
+    {"validate", "", 0, 0},
+    {"toc", "", 0, 0},
+    {"index", "", 0, 0},
+    {"search", "QUERY", 1, 1},
+    {"chapter", "CHAPTER_ID", 1, 1},
+    {"inspect-symbol", "SYMBOL", 1, 1},
+    {"inspect-file", "KERNEL_PATH", 1, 1},
+    {"version", "", 0, 0}
 };
 
 static void print_usage(FILE *stream)
@@ -62,14 +60,14 @@ static void print_usage(FILE *stream)
         "\n"
         "Commands:\n"
         "  config              Load and print the effective configuration\n"
-        "  build               Build the complete HTML book (Milestone 2+)\n"
-        "  validate            Validate links, IDs, and metadata (Milestone 3)\n"
-        "  toc                 Generate the table of contents (Milestone 3)\n"
-        "  index               Generate the searchable index (Milestone 3)\n"
-        "  search QUERY        Search the generated index (Milestone 3)\n"
-        "  chapter CHAPTER_ID  Render one chapter (Milestone 3)\n"
-        "  inspect-symbol SYM  Inspect a kernel symbol (Milestone 4)\n"
-        "  inspect-file PATH   Inspect a kernel source file (Milestone 4)\n"
+        "  build               Render the complete standalone HTML book\n"
+        "  validate            Validate metadata, IDs, links, and prerequisites\n"
+        "  toc                 Print the table of contents\n"
+        "  index               Generate the offline search index\n"
+        "  search QUERY        Search the generated index\n"
+        "  chapter CHAPTER_ID  Render one chapter as a standalone page\n"
+        "  inspect-symbol SYM  Find a kernel symbol in kernel_source_dir\n"
+        "  inspect-file PATH   List symbols in one kernel source/header file\n"
         "  version             Show the linuxbook version\n"
         "  help [COMMAND]      Show this help, optionally for one command\n"
         "\n"
@@ -77,7 +75,7 @@ static void print_usage(FILE *stream)
         "  key = value         One setting per line; '#' starts a comment line.\n"
         "  Relative paths in a configuration file resolve against its directory.\n"
         "\n"
-        "Exit status: 0 success, 1 error, 2 usage error, 3 feature not yet available.\n");
+        "Exit status: 0 success, 1 error, 2 usage error.\n");
 }
 
 static int print_usage_error(const char *format, const char *detail)
@@ -143,43 +141,321 @@ static int run_config(const cli_options *options)
     return EXIT_CODE_OK;
 }
 
-static int show_command_help(const command_spec *spec)
+static lb_status load_book_or_report(const cli_options *options,
+                                     lb_config *config, lb_chapter_list *list,
+                                     int *exit_status)
 {
-    (void)fprintf(stdout, "Usage: linuxbook %s%s%s\n", spec->name,
-                  spec->arguments[0] != '\0' ? " " : "", spec->arguments);
-    if (spec->unavailable_reason != NULL) {
-        (void)fprintf(stdout, "Status: not available yet in this build: %s\n",
-                      spec->unavailable_reason);
+    lb_error error;
+    lb_status status;
+
+    if (load_config_or_report(options, config, exit_status) != LB_OK) {
+        return LB_ERR_CONFIG;
+    }
+    lb_chapter_list_init(list);
+    lb_error_clear(&error);
+    status = lb_chapter_list_load(list, config->source_dir, &error);
+    if (status != LB_OK) {
+        *exit_status = report_error(&error, "book");
+        return status;
+    }
+    return LB_OK;
+}
+
+static void print_diagnostics(const lb_diagnostic_list *diagnostics)
+{
+    size_t index;
+
+    for (index = 0; index < diagnostics->items.length; index++) {
+        const lb_diagnostic *diagnostic =
+            lb_vector_at_const(&diagnostics->items, index);
+        (void)fprintf(stderr, "linuxbook: %s: %s: %s\n",
+                      (diagnostic->severity == LB_DIAGNOSTIC_ERROR) ? "error"
+                                                                    : "warning",
+                      (diagnostic->source != NULL) ? diagnostic->source : "<book>",
+                      (diagnostic->message != NULL) ? diagnostic->message
+                                                    : "invalid");
+    }
+}
+
+static lb_status validate_or_report(const lb_chapter_list *list, int *exit_status)
+{
+    lb_diagnostic_list diagnostics;
+    lb_error error;
+    lb_status status;
+
+    lb_diagnostic_list_init(&diagnostics);
+    lb_error_clear(&error);
+    status = lb_book_validate(list, &diagnostics, &error);
+    if (status != LB_OK) {
+        lb_diagnostic_list_free(&diagnostics);
+        *exit_status = report_error(&error, "validation");
+        return status;
+    }
+    print_diagnostics(&diagnostics);
+    if (diagnostics.error_count > 0) {
+        (void)fprintf(stderr, "linuxbook: validation failed with %zu error(s)\n",
+                      diagnostics.error_count);
+        *exit_status = EXIT_CODE_FAILURE;
+        status = LB_ERR_PARSE;
     } else {
-        (void)fprintf(stdout, "Status: available in this build\n");
+        (void)printf("ok - %zu chapter(s) validated%s\n", list->chapters.length,
+                     diagnostics.warning_count > 0 ? " with warnings" : "");
+    }
+    lb_diagnostic_list_free(&diagnostics);
+    return status;
+}
+
+static int run_build(const cli_options *options)
+{
+    lb_config config;
+    lb_chapter_list list;
+    lb_error error;
+    lb_status status;
+    int exit_status = EXIT_CODE_OK;
+    size_t chapters = 0;
+
+    if (load_book_or_report(options, &config, &list, &exit_status) != LB_OK) {
+        lb_config_free(&config);
+        return exit_status;
+    }
+    if (validate_or_report(&list, &exit_status) == LB_OK) {
+        lb_error_clear(&error);
+        status = lb_book_build(&config, &list, &chapters, &error);
+        if (status != LB_OK) {
+            exit_status = report_error(&error, "build");
+        } else {
+            (void)printf("built %zu chapter(s) into %s\n", chapters,
+                         config.output_dir);
+            exit_status = EXIT_CODE_OK;
+        }
+    }
+    lb_chapter_list_free(&list);
+    lb_config_free(&config);
+    return exit_status;
+}
+
+static int run_validate(const cli_options *options)
+{
+    lb_config config;
+    lb_chapter_list list;
+    int exit_status = EXIT_CODE_OK;
+
+    if (load_book_or_report(options, &config, &list, &exit_status) != LB_OK) {
+        lb_config_free(&config);
+        return exit_status;
+    }
+    (void)validate_or_report(&list, &exit_status);
+    lb_chapter_list_free(&list);
+    lb_config_free(&config);
+    return exit_status;
+}
+
+static int run_toc(const cli_options *options)
+{
+    lb_config config;
+    lb_chapter_list list;
+    lb_error error;
+    lb_status status;
+    int exit_status = EXIT_CODE_OK;
+
+    if (load_book_or_report(options, &config, &list, &exit_status) != LB_OK) {
+        lb_config_free(&config);
+        return exit_status;
+    }
+    lb_error_clear(&error);
+    status = lb_render_toc_text(&list, stdout, &error);
+    lb_chapter_list_free(&list);
+    lb_config_free(&config);
+    if (status != LB_OK) {
+        return report_error(&error, "toc");
     }
     return EXIT_CODE_OK;
 }
 
-static int run_unavailable(const command_spec *spec, const cli_options *options)
+static int run_index(const cli_options *options)
+{
+    lb_config config;
+    lb_chapter_list list;
+    lb_search_index index;
+    lb_error error;
+    lb_status status;
+    int exit_status = EXIT_CODE_OK;
+    char *output_dir = NULL;
+    char *index_path = NULL;
+
+    if (load_book_or_report(options, &config, &list, &exit_status) != LB_OK) {
+        lb_config_free(&config);
+        return exit_status;
+    }
+    lb_search_index_init(&index);
+    lb_error_clear(&error);
+    status = lb_path_resolve(config.output_dir, "search-index.tsv", &index_path,
+                             &error);
+    if (status == LB_OK) {
+        output_dir = lb_strdup(config.output_dir, &error);
+        if (output_dir == NULL) {
+            status = LB_ERR_ALLOC;
+        }
+    }
+    if (status == LB_OK) {
+        status = lb_mkdir_p(output_dir, &error);
+    }
+    if (status == LB_OK) {
+        status = lb_search_index_build(&list, &index, &error);
+    }
+    if (status == LB_OK) {
+        status = lb_search_index_write(&index, index_path, &error);
+    }
+    if (status != LB_OK) {
+        exit_status = report_error(&error, "index");
+    } else {
+        (void)printf("indexed %zu chapter(s), %zu term posting(s) into %s\n",
+                     index.chapters.length, index.postings.length, index_path);
+    }
+    free(output_dir);
+    free(index_path);
+    lb_search_index_free(&index);
+    lb_chapter_list_free(&list);
+    lb_config_free(&config);
+    return exit_status;
+}
+
+static int run_search(const cli_options *options, const char *query)
+{
+    lb_config config;
+    lb_search_index index;
+    lb_error error;
+    lb_status status;
+    int exit_status = EXIT_CODE_OK;
+    char *index_path = NULL;
+
+    if (load_config_or_report(options, &config, &exit_status) != LB_OK) {
+        return exit_status;
+    }
+    lb_search_index_init(&index);
+    lb_error_clear(&error);
+    status = lb_path_resolve(config.output_dir, "search-index.tsv", &index_path,
+                             &error);
+    if (status == LB_OK) {
+        status = lb_search_index_read(index_path, &index, &error);
+    }
+    if (status == LB_OK) {
+        status = lb_search_query(&index, query, stdout, &error);
+    }
+    free(index_path);
+    lb_search_index_free(&index);
+    lb_config_free(&config);
+    if (status != LB_OK) {
+        exit_status = report_error(&error, "search");
+        return exit_status;
+    }
+    return EXIT_CODE_OK;
+}
+
+static int run_chapter(const cli_options *options, const char *id)
+{
+    lb_config config;
+    lb_chapter_list list;
+    const lb_chapter *chapter;
+    lb_string page;
+    lb_error error;
+    lb_status status;
+    int exit_status = EXIT_CODE_OK;
+
+    if (load_book_or_report(options, &config, &list, &exit_status) != LB_OK) {
+        lb_config_free(&config);
+        return exit_status;
+    }
+    chapter = lb_chapter_list_find(&list, id);
+    if (chapter == NULL) {
+        chapter = lb_chapter_list_find_file(&list, id);
+    }
+    if (chapter == NULL) {
+        (void)fprintf(stderr, "linuxbook: error: chapter '%s' not found\n", id);
+        lb_chapter_list_free(&list);
+        lb_config_free(&config);
+        return EXIT_CODE_FAILURE;
+    }
+    lb_string_init(&page);
+    lb_error_clear(&error);
+    status = lb_render_chapter_page(&list, chapter, &config, &page, &error);
+    if (status == LB_OK) {
+        if (fwrite(lb_string_cstr(&page), 1, lb_string_length(&page), stdout)
+            != lb_string_length(&page)) {
+            LB_ERROR_SET(&error, LB_ERR_IO, "cannot write rendered chapter");
+            status = LB_ERR_IO;
+        }
+    }
+    lb_string_free(&page);
+    lb_chapter_list_free(&list);
+    lb_config_free(&config);
+    if (status != LB_OK) {
+        exit_status = report_error(&error, "chapter");
+    }
+    return exit_status;
+}
+
+static int run_inspect_symbol(const cli_options *options, const char *symbol)
 {
     lb_config config;
     lb_error error;
-    const char *reason = spec->unavailable_reason;
+    lb_status status;
     int exit_status = EXIT_CODE_OK;
 
     if (load_config_or_report(options, &config, &exit_status) != LB_OK) {
         return exit_status;
     }
-    lb_config_free(&config);
-
-    if (strcmp(spec->name, "build") == 0) {
-        if (lb_html_parser_default_backend() == NULL) {
-            reason = "no HTML5 parser backend is linked in this build; "
-                     "document loading and publishing arrive in Milestone 2";
-        }
+    if (config.kernel_source_dir == NULL) {
+        (void)fprintf(stderr,
+                      "linuxbook: error: kernel_source_dir is not set in the configuration\n");
+        lb_config_free(&config);
+        return EXIT_CODE_FAILURE;
     }
-
     lb_error_clear(&error);
-    LB_ERROR_SET(&error, LB_ERR_UNSUPPORTED,
-                 "'%s' is not available in this build: %s", spec->name, reason);
-    lb_error_print(&error, stderr, "not implemented");
-    return EXIT_CODE_UNAVAILABLE;
+    status = lb_kernel_inspect_symbol(config.kernel_source_dir, symbol, stdout,
+                                      &error);
+    lb_config_free(&config);
+    if (status != LB_OK) {
+        return report_error(&error, "inspect-symbol");
+    }
+    return EXIT_CODE_OK;
+}
+
+static int run_inspect_file(const cli_options *options, const char *path)
+{
+    lb_config config;
+    lb_c_symbol_list symbols;
+    lb_error error;
+    lb_status status;
+    int exit_status = EXIT_CODE_OK;
+
+    if (load_config_or_report(options, &config, &exit_status) != LB_OK) {
+        return exit_status;
+    }
+    if (config.kernel_source_dir == NULL) {
+        (void)fprintf(stderr,
+                      "linuxbook: error: kernel_source_dir is not set in the configuration\n");
+        lb_config_free(&config);
+        return EXIT_CODE_FAILURE;
+    }
+    lb_c_symbol_list_init(&symbols);
+    lb_error_clear(&error);
+    status = lb_kernel_inspect_file(config.kernel_source_dir, path, &symbols,
+                                    stdout, &error);
+    lb_c_symbol_list_free(&symbols);
+    lb_config_free(&config);
+    if (status != LB_OK) {
+        return report_error(&error, "inspect-file");
+    }
+    return EXIT_CODE_OK;
+}
+
+static int show_command_help(const command_spec *spec)
+{
+    (void)fprintf(stdout, "Usage: linuxbook %s%s%s\n", spec->name,
+                  spec->arguments[0] != '\0' ? " " : "", spec->arguments);
+    (void)fprintf(stdout, "Status: available in this build\n");
+    return EXIT_CODE_OK;
 }
 
 int main(int argc, char **argv)
@@ -272,8 +548,29 @@ int main(int argc, char **argv)
         (void)printf("linuxbook %s\n", LINUXBOOK_VERSION);
         return EXIT_CODE_OK;
     }
-    if (spec->unavailable_reason != NULL) {
-        return run_unavailable(spec, &options);
+    if (strcmp(spec->name, "build") == 0) {
+        return run_build(&options);
+    }
+    if (strcmp(spec->name, "validate") == 0) {
+        return run_validate(&options);
+    }
+    if (strcmp(spec->name, "toc") == 0) {
+        return run_toc(&options);
+    }
+    if (strcmp(spec->name, "index") == 0) {
+        return run_index(&options);
+    }
+    if (strcmp(spec->name, "search") == 0) {
+        return run_search(&options, command_arguments);
+    }
+    if (strcmp(spec->name, "chapter") == 0) {
+        return run_chapter(&options, command_arguments);
+    }
+    if (strcmp(spec->name, "inspect-symbol") == 0) {
+        return run_inspect_symbol(&options, command_arguments);
+    }
+    if (strcmp(spec->name, "inspect-file") == 0) {
+        return run_inspect_file(&options, command_arguments);
     }
 
     (void)fprintf(stderr, "linuxbook: error: command '%s' has no handler\n", spec->name);

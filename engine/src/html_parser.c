@@ -2,6 +2,7 @@
 
 #include <stdlib.h>
 
+#include "html_gumbo.h"
 #include "memory.h"
 
 struct lb_html_parser {
@@ -11,12 +12,7 @@ struct lb_html_parser {
 
 const lb_html_parser_backend *lb_html_parser_default_backend(void)
 {
-    /*
-     * Milestone 1 intentionally ships no HTML5 backend. The Lexbor adapter
-     * arrives in Milestone 2 and will be the only production backend selected
-     * here. Returning NULL is a truthful capability answer, not a stub parser.
-     */
-    return NULL;
+    return lb_html_gumbo_backend();
 }
 
 const char *lb_html_parser_backend_name(const lb_html_parser_backend *backend)
@@ -34,8 +30,7 @@ static int backend_is_complete(const lb_html_parser_backend *backend)
         && backend->name[0] != '\0'
         && backend->create != NULL
         && backend->destroy != NULL
-        && backend->parse != NULL
-        && backend->document_destroy != NULL;
+        && backend->parse != NULL;
 }
 
 lb_status lb_html_parser_create(const lb_html_parser_backend *backend,
@@ -102,6 +97,7 @@ lb_status lb_html_parser_parse(lb_html_parser *parser, const char *input,
 {
     lb_status status;
     const char *label;
+    lb_html_document *document = NULL;
 
     if (out_document != NULL) {
         *out_document = NULL;
@@ -114,24 +110,24 @@ lb_status lb_html_parser_parse(lb_html_parser *parser, const char *input,
 
     label = (source_name != NULL) ? source_name : "<input>";
     status = parser->backend->parse(parser->state, input, input_length, label,
-                                    out_document, error);
+                                    &document, error);
     if (status != LB_OK) {
+        if (document != NULL) {
+            /* A faulty backend returned failure with a live document. */
+            lb_html_document_free(document);
+        }
         *out_document = NULL;
         return status;
     }
-    if (*out_document == NULL) {
+    if (document == NULL || document->root == NULL
+        || document->root->type != LB_NODE_DOCUMENT) {
         LB_ERROR_SET(error, LB_ERR_INTERNAL,
-                     "HTML parser backend '%s' reported success without a document",
+                     "HTML parser backend '%s' reported success without a valid document",
                      parser->backend->name);
+        lb_html_document_free(document);
         return LB_ERR_INTERNAL;
     }
-    return LB_OK;
-}
 
-void lb_html_document_destroy(lb_html_parser *parser, lb_html_document *document)
-{
-    if (parser == NULL || document == NULL) {
-        return;
-    }
-    parser->backend->document_destroy(parser->state, document);
+    *out_document = document;
+    return LB_OK;
 }

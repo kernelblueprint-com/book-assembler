@@ -1,16 +1,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "document.h"
+#include "html_gumbo.h"
 #include "html_parser.h"
 #include "memory.h"
 #include "test_harness.h"
-
-/* Define the opaque document type for the mock backend. */
-struct lb_html_document {
-    int magic;
-};
-
-#define MOCK_DOCUMENT_MAGIC 0x4C42444F
 
 /*
  * The backend create callback receives no user context, so the mock records
@@ -21,7 +16,6 @@ typedef struct mock_log {
     int creates;
     int destroys;
     int parses;
-    int document_destroys;
     size_t last_input_length;
     char last_source[64];
 } mock_log;
@@ -52,8 +46,8 @@ static void mock_destroy(void *state)
 }
 
 static lb_status mock_parse(void *state, const char *input, size_t input_length,
-                            const char *source_name, lb_html_document **out_document,
-                            lb_error *error)
+                            const char *source_name,
+                            lb_html_document **out_document, lb_error *error)
 {
     mock_state *mock = state;
     lb_html_document *document;
@@ -77,40 +71,61 @@ static lb_status mock_parse(void *state, const char *input, size_t input_length,
         *out_document = NULL;
         return LB_OK;
     }
-
-    document = lb_malloc(sizeof(*document), error);
-    if (document == NULL) {
-        return LB_ERR_ALLOC;
+    if (input_length >= 6 && memcmp(input, "noroot", 6) == 0) {
+        /* Success with a document that has no root must also be rejected. */
+        document = lb_malloc(sizeof(*document), error);
+        if (document == NULL) {
+            return LB_ERR_ALLOC;
+        }
+        memset(document, 0, sizeof(*document));
+        *out_document = document;
+        return LB_OK;
     }
-    document->magic = MOCK_DOCUMENT_MAGIC;
+
+    document = lb_html_document_create(error);
+    if (document != NULL) {
+        if (lb_html_document_set_source(document, source_name, error) != LB_OK) {
+            lb_html_document_free(document);
+            document = NULL;
+        }
+    }
     *out_document = document;
-    return LB_OK;
-}
-
-static void mock_document_destroy(void *state, lb_html_document *document)
-{
-    (void)state;
-    log_state.document_destroys++;
-    if (document != NULL && document->magic == MOCK_DOCUMENT_MAGIC) {
-        document->magic = 0;
-    }
-    free(document);
+    return (document != NULL) ? LB_OK : LB_ERR_ALLOC;
 }
 
 static const lb_html_parser_backend mock_backend = {
     "mock",
     mock_create,
     mock_destroy,
-    mock_parse,
-    mock_document_destroy
+    mock_parse
 };
 
 static const lb_html_parser_backend incomplete_backend = {
     "incomplete",
     mock_create,
     mock_destroy,
-    NULL,
-    mock_document_destroy
+    NULL
+};
+
+static const lb_html_parser_backend nameless_backend = {
+    "",
+    mock_create,
+    mock_destroy,
+    mock_parse
+};
+
+static lb_status failing_create(void **out_state, lb_error *error)
+{
+    *out_state = NULL;
+    LB_ERROR_SET(error, LB_ERR_IO, "cannot start mock backend");
+    return LB_ERR_IO;
+}
+
+static const lb_html_parser_backend failing_backend = {
+    "failing",
+    failing_create,
+    mock_destroy,
+    mock_parse
 };
 
 int main(void)
@@ -126,27 +141,35 @@ int main(void)
     lb_error_clear(&error);
     memset(&log_state, 0, sizeof(log_state));
 
-    LB_TEST_CHECK(&test, lb_html_parser_default_backend() == NULL);
+    LB_TEST_CHECK(&test, lb_html_parser_default_backend() != NULL);
+    LB_TEST_CHECK(&test, lb_html_parser_default_backend() == lb_html_gumbo_backend());
+    LB_TEST_CHECK(&test, strcmp(lb_html_parser_default_backend()->name, "gumbo") == 0);
     LB_TEST_CHECK(&test, strcmp(lb_html_parser_backend_name(NULL), "(none)") == 0);
+    LB_TEST_CHECK(&test, strcmp(lb_html_parser_backend_name(&nameless_backend), "(none)") == 0);
     LB_TEST_CHECK(&test, strcmp(lb_html_parser_backend_name(&mock_backend), "mock") == 0);
 
-    /* No production backend is linked yet: creation must fail honestly. */
-    error.code = LB_OK;
-    LB_TEST_CHECK(&test, lb_html_parser_create(NULL, &parser, &error) == LB_ERR_UNSUPPORTED);
-    LB_TEST_CHECK(&test, parser == NULL);
-    LB_TEST_CHECK(&test, error.code == LB_ERR_UNSUPPORTED);
-    LB_TEST_CHECK(&test, strstr(error.message, "no HTML5 parser backend") != NULL);
-
-    error.code = LB_OK;
-    LB_TEST_CHECK(&test, lb_html_parser_create(&incomplete_backend, &parser, &error) == LB_ERR_INVALID_ARGUMENT);
+    LB_TEST_CHECK(&test, lb_html_parser_create(&incomplete_backend, &parser, &error)
+                         == LB_ERR_INVALID_ARGUMENT);
     LB_TEST_CHECK(&test, parser == NULL);
     LB_TEST_CHECK(&test, error.code == LB_ERR_INVALID_ARGUMENT);
 
     error.code = LB_OK;
-    LB_TEST_CHECK(&test, lb_html_parser_create(&mock_backend, NULL, &error) == LB_ERR_INVALID_ARGUMENT);
+    LB_TEST_CHECK(&test, lb_html_parser_create(&nameless_backend, &parser, &error)
+                         == LB_ERR_INVALID_ARGUMENT);
     LB_TEST_CHECK(&test, error.code == LB_ERR_INVALID_ARGUMENT);
 
-    /* Successful create, two independent documents, and cleanup order. */
+    error.code = LB_OK;
+    LB_TEST_CHECK(&test, lb_html_parser_create(&mock_backend, NULL, &error)
+                         == LB_ERR_INVALID_ARGUMENT);
+    LB_TEST_CHECK(&test, error.code == LB_ERR_INVALID_ARGUMENT);
+
+    error.code = LB_OK;
+    LB_TEST_CHECK(&test, lb_html_parser_create(&failing_backend, &parser, &error)
+                         == LB_ERR_IO);
+    LB_TEST_CHECK(&test, parser == NULL);
+    LB_TEST_CHECK(&test, strstr(error.message, "cannot start mock backend") != NULL);
+
+    /* Successful create, two independent documents, and cleanup. */
     error.code = LB_OK;
     LB_TEST_CHECK(&test, lb_html_parser_create(&mock_backend, &parser, &error) == LB_OK);
     LB_TEST_CHECK(&test, parser != NULL);
@@ -155,8 +178,9 @@ int main(void)
     if (parser != NULL) {
         LB_TEST_CHECK(&test, lb_html_parser_parse(parser, input, sizeof(input) - 1,
                                                   "unit.html", &document, &error) == LB_OK);
-        LB_TEST_CHECK(&test, document != NULL);
-        LB_TEST_CHECK(&test, document != NULL && document->magic == MOCK_DOCUMENT_MAGIC);
+        LB_TEST_CHECK(&test, document != NULL && document->root != NULL);
+        LB_TEST_CHECK(&test, document != NULL
+                             && strcmp(document->source_name, "unit.html") == 0);
         LB_TEST_CHECK(&test, log_state.parses == 1);
         LB_TEST_CHECK(&test, log_state.last_input_length == sizeof(input) - 1);
         LB_TEST_CHECK(&test, strcmp(log_state.last_source, "unit.html") == 0);
@@ -167,12 +191,11 @@ int main(void)
         LB_TEST_CHECK(&test, strcmp(log_state.last_source, "<input>") == 0);
         LB_TEST_CHECK(&test, log_state.last_input_length == 0);
 
-        lb_html_document_destroy(parser, document);
+        lb_html_document_free(document);
         document = NULL;
-        lb_html_document_destroy(parser, second);
+        lb_html_document_free(second);
         second = NULL;
-        lb_html_document_destroy(parser, NULL);
-        LB_TEST_CHECK(&test, log_state.document_destroys == 2);
+        lb_html_document_free(NULL);
 
         /* A failed parse leaves the parser reusable and reports the error. */
         error.code = LB_OK;
@@ -185,7 +208,7 @@ int main(void)
         LB_TEST_CHECK(&test, lb_html_parser_parse(parser, input, sizeof(input) - 1,
                                                   "again.html", &document, &error) == LB_OK);
         LB_TEST_CHECK(&test, document != NULL);
-        lb_html_document_destroy(parser, document);
+        lb_html_document_free(document);
         document = NULL;
 
         /* A backend claiming success without a document is caught. */
@@ -194,26 +217,46 @@ int main(void)
                                                   &document, &error) == LB_ERR_INTERNAL);
         LB_TEST_CHECK(&test, document == NULL);
         LB_TEST_CHECK(&test, error.code == LB_ERR_INTERNAL);
-        LB_TEST_CHECK(&test, strstr(error.message, "without a document") != NULL);
+        LB_TEST_CHECK(&test, strstr(error.message, "without a valid document") != NULL);
 
-        /* Invalid wrapper arguments. */
+        /* Success with a rootless document is caught and released. */
         error.code = LB_OK;
-        LB_TEST_CHECK(&test, lb_html_parser_parse(NULL, input, 1, "x", &document, &error) == LB_ERR_INVALID_ARGUMENT);
+        LB_TEST_CHECK(&test, lb_html_parser_parse(parser, "noroot", 6, "odd.html",
+                                                  &document, &error) == LB_ERR_INTERNAL);
+        LB_TEST_CHECK(&test, document == NULL);
+        LB_TEST_CHECK(&test, error.code == LB_ERR_INTERNAL);
+
+        /* Invalid wrapper arguments clear the output. */
+        document = (lb_html_document *)&parser;
+        error.code = LB_OK;
+        LB_TEST_CHECK(&test, lb_html_parser_parse(NULL, input, 1, "x", &document, &error)
+                             == LB_ERR_INVALID_ARGUMENT);
         LB_TEST_CHECK(&test, document == NULL);
         LB_TEST_CHECK(&test, error.code == LB_ERR_INVALID_ARGUMENT);
         error.code = LB_OK;
-        LB_TEST_CHECK(&test, lb_html_parser_parse(parser, NULL, 0, "x", &document, &error) == LB_ERR_INVALID_ARGUMENT);
+        LB_TEST_CHECK(&test, lb_html_parser_parse(parser, NULL, 0, "x", &document, &error)
+                             == LB_ERR_INVALID_ARGUMENT);
         error.code = LB_OK;
-        LB_TEST_CHECK(&test, lb_html_parser_parse(parser, input, 1, "x", NULL, &error) == LB_ERR_INVALID_ARGUMENT);
+        LB_TEST_CHECK(&test, lb_html_parser_parse(parser, input, 1, "x", NULL, &error)
+                             == LB_ERR_INVALID_ARGUMENT);
 
-        lb_html_document_destroy(NULL, document);
         lb_html_parser_destroy(parser);
         parser = NULL;
         LB_TEST_CHECK(&test, log_state.destroys == 1);
     }
 
+    /* Default backend parses real HTML without a custom backend descriptor. */
+    LB_TEST_CHECK(&test, lb_html_parser_create(NULL, &parser, &error) == LB_OK);
+    if (parser != NULL) {
+        LB_TEST_CHECK(&test, lb_html_parser_parse(parser, input, sizeof(input) - 1,
+                                                  NULL, &document, &error) == LB_OK);
+        LB_TEST_CHECK(&test, document != NULL
+                             && lb_node_find_first(document->root, "p", NULL) != NULL);
+        lb_html_document_free(document);
+        lb_html_parser_destroy(parser);
+    }
+
     /* Defensive NULL handling. */
-    lb_html_document_destroy(NULL, NULL);
     lb_html_parser_destroy(NULL);
     LB_TEST_CHECK(&test, 1);
 

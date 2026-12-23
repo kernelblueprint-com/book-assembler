@@ -1,25 +1,26 @@
 # Linux Internals Book & Pure C Publishing Engine
 
-A documentation platform for a Linux kernel internals book. The publishing engine,
-HTML parser boundary, validation, indexing, kernel source analyzer, and CLI are
-written in C17. The book is authored in semantic HTML5 and styled with CSS3. Make
-orchestrates builds and tests.
+A documentation platform for a Linux kernel internals book. The publishing
+engine, HTML5 integration, validation, search, kernel source analyzer, and CLI
+are written in C17. Book chapters are authored as semantic HTML5 and styled with
+CSS3. Make orchestrates builds and tests.
 
-**Current status: Milestone 1 (project foundation) is complete.** The CLI,
-configuration loader, error model, dynamic string/vector utilities, path handling,
-HTML parser boundary, and test infrastructure are implemented and tested. The
-publishing pipeline and kernel analyzer are planned for later milestones and are
-not stubbed as working features. See [Current limitations](#current-limitations)
-and [Milestones](#milestones).
+**Current status: the engine systems are complete and tested. No book chapters
+are authored yet.** Per the current scope, this repository contains the
+publishing and analysis systems only: there is no book content under
+`book/chapters/`, and no claims are made that a complete book exists. The
+pipeline is exercised with temporary fixture books in the tests. See
+[Current limitations](#current-limitations) and [Writing book sources](#writing-book-sources).
 
 ## Quick start
 
 Requirements: a C17 compiler, GNU Make, GNU `ar`, a POSIX shell, and a POSIX
-environment (Linux is the target). There are no third-party dependencies yet.
+environment (Linux is the target). There are no external runtime dependencies.
+A standards-aware HTML5 parser, Gumbo, is vendored under `third_party/gumbo/`.
 
 ```sh
 make                 # build build/bin/linuxbook
-make test            # unit tests + CLI integration tests
+make test            # 13 unit suites + CLI integration tests
 ./build/bin/linuxbook version
 ./build/bin/linuxbook config
 ```
@@ -30,9 +31,6 @@ The default configuration is [`book/book.conf`](book/book.conf):
 ./build/bin/linuxbook --config book/book.conf config
 ```
 
-Example output (paths are absolute because they are resolved against the
-configuration file's directory):
-
 ```text
 config = /home/user/linux-internals/book/book.conf
 title = Linux Internals
@@ -42,95 +40,129 @@ output_dir = /home/user/linux-internals/output
 kernel_source_dir = (unset)
 ```
 
-## What works in Milestone 1
+Because the repository intentionally ships no chapters, `validate`, `toc`,
+`index`, and `build` on the default config report that no chapter files were
+found. Point `source_dir` (or `--config`) at a book directory containing
+`chapters/*.html` to use them.
 
-- **CLI** (`engine/src/main.c`): global `--config` / `--config=PATH` options,
-  `help`, `version`, and `config` commands; deterministic exit codes; per-command
-  arity checks; explicit "not available" diagnostics for later commands.
-- **Configuration** (`engine/src/config.c`, `engine/src/path.c`): strict line-based
-  `key = value` parser, comments, duplicate/unknown-key detection with file and
-  line diagnostics, defaults, optional kernel source directory, and lexical
-  resolution/normalization of paths relative to the config file.
-- **Error model** (`engine/src/error.c`): status codes, caller-owned diagnostics
-  with message plus source `file:line`, and consistent `linuxbook: error:` output.
-- **Memory, strings, vectors** (`memory.c`, `string.c`, `vector.c`): checked
-  allocation wrappers with overflow detection, a growable NUL-terminated string,
-  and a generic contiguous vector. All allocation-owning APIs document ownership.
-- **HTML parser boundary** (`engine/include/html_parser.h`,
-  `engine/src/html_parser.c`): a backend vtable, wrapper-enforced lifetime and
-  output rules, and an honest "no parser linked" result until the backend is
-  integrated in Milestone 2. No regex or naive string scanning is used for HTML.
-- **Tests**: 348 unit assertions across seven suites plus CLI integration tests.
-  The suite runs cleanly under AddressSanitizer and UndefinedBehaviorSanitizer
-  when the compiler's sanitizer runtime is installed.
+## Commands
 
-### Commands currently available
-
-| Command | Milestone 1 behavior |
+| Command | Behavior |
 | --- | --- |
-| `linuxbook config` | Loads and prints the effective configuration. |
-| `linuxbook version` | Prints `linuxbook 0.1.0`. |
-| `linuxbook help [COMMAND]` | Prints general or per-command help. |
-| `linuxbook build` | Exit 3: no HTML parser backend is linked yet (Milestone 2). |
-| `linuxbook validate`, `toc`, `index` | Exit 3: Milestone 3. |
-| `linuxbook search QUERY`, `chapter ID` | Exit 3: Milestone 3. |
-| `linuxbook inspect-symbol SYMBOL`, `inspect-file PATH` | Exit 3: Milestone 4. |
+| `linuxbook config` | Load and print the effective configuration. |
+| `linuxbook build` | Validate and render the complete standalone HTML book, TOC, stylesheet, and search index into `output_dir`. |
+| `linuxbook validate` | Check chapter metadata, IDs, links, and prerequisites; prints diagnostics and exits 1 on errors. |
+| `linuxbook toc` | Print the table of contents as text (number, title, category, id). |
+| `linuxbook index` | Generate `output_dir/search-index.tsv` from the chapters. |
+| `linuxbook search QUERY` | Search the generated index; every query word must match by case-insensitive prefix. |
+| `linuxbook chapter CHAPTER_ID` | Render one chapter (by id, filename, or id without suffix) as a complete HTML page on stdout. |
+| `linuxbook inspect-symbol SYMBOL` | Recursively scan `kernel_source_dir` for occurrences of a C identifier. |
+| `linuxbook inspect-file KERNEL_PATH` | List recognized symbols in one kernel `.c`/`.h` file. |
+| `linuxbook version` | Print `linuxbook 0.1.0`. |
+| `linuxbook help [COMMAND]` | Print general or per-command help. |
 
-Commands listed as Milestone 2+ still validate their argument count and load the
-configuration before reporting that they are unavailable. In particular, `build`
-checks `lb_html_parser_default_backend()` at runtime and reports the missing
-backend; it never claims to have parsed or generated anything.
+Global options: `--config PATH`, `--config=PATH`, `-h`, `--help`, `-V`,
+`--version`. `linuxbook <command> --help` shows command usage.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | Runtime, I/O, configuration, validation, or lookup error |
+| `2` | Usage error (unknown option/command, wrong argument count) |
+
+### Example session on a fixture book
 
 ```sh
-./build/bin/linuxbook help
-./build/bin/linuxbook help search
-./build/bin/linuxbook search "memory management"; echo "exit=$?"
-# exit=3 in Milestone 1, with a diagnostic explaining that the index is missing
+BOOK=/tmp/example-book
+mkdir -p "$BOOK/chapters"
+cat >"$BOOK/book.conf" <<'EOF'
+title = Example Systems Book
+source_dir = .
+output_dir = ../example-out
+EOF
+cat >"$BOOK/chapters/01-intro.html" <<'EOF'
+<article class="chapter" id="intro" data-chapter="1" data-category="Foundations">
+  <h1>Introduction</h1>
+  <p class="chapter-description">Start here.</p>
+</article>
+EOF
+cat >"$BOOK/chapters/02-memory.html" <<'EOF'
+<article class="chapter" id="memory" data-chapter="2" data-category="Memory"
+         data-complexity="2" data-prerequisites="intro">
+  <h1>Memory Management</h1>
+  <p>Memory management and virtual memory.</p>
+</article>
+EOF
+
+./build/bin/linuxbook --config "$BOOK/book.conf" validate
+./build/bin/linuxbook --config "$BOOK/book.conf" toc
+./build/bin/linuxbook --config "$BOOK/book.conf" build
+./build/bin/linuxbook --config "$BOOK/book.conf" search "memory virtual"
+./build/bin/linuxbook --config "$BOOK/book.conf" chapter memory | head
 ```
 
-Exit codes are stable: `0` success, `1` runtime/configuration error, `2` usage
-error, `3` feature not yet available in this build.
+Generated output layout:
 
-## Building
+```text
+example-out/
+├── index.html              # parsed book/index.html or generated overview
+├── toc.html                # standalone table-of-contents page
+├── assets/css/main.css     # embedded default stylesheet (screen + print)
+├── chapters/intro.html
+├── chapters/memory.html
+└── search-index.tsv
+```
+
+Every page is a complete standalone HTML document (`<!DOCTYPE html>`, language,
+UTF-8 meta, viewport meta, title, stylesheet link). Chapter pages include
+previous/next navigation; the build is deterministic (no timestamps or host
+paths in generated pages).
+
+## Build and install
 
 ```sh
-make                         # default build with CC=cc, -O2 -g
+make                         # build build/bin/linuxbook
 make CC=clang                # choose a compiler
 make CFLAGS="-O0 -g3"        # caller flags are preserved; required flags still apply
 make -j4                     # parallel build
-make clean                   # remove generated object files, libraries, binaries
+make clean                   # remove generated object files, tests, binaries
 make distclean               # clean, and remove generated output/ artifacts
 make install PREFIX=/usr/local DESTDIR=/tmp/stage
 ```
 
-The project always appends the strict baseline flags:
-`-std=c17 -Wall -Wextra -Wpedantic -Werror`, plus `-D_POSIX_C_SOURCE=200809L`.
-`CPPFLAGS`, `CFLAGS`, `LDFLAGS`, `LDLIBS`, `BUILD_DIR`, and `CONFIG` are
-overridable. Header dependency files are generated with `-MMD -MP` and included
-automatically. The installed executable is `$(DESTDIR)$(PREFIX)/bin/linuxbook`.
-
-### Make targets for book work
+Project C flags always include `-std=c17 -Wall -Wextra -Wpedantic -Werror` and
+`-D_POSIX_C_SOURCE=200809L`. `CPPFLAGS`, `CFLAGS`, `LDFLAGS`, `LDLIBS`,
+`BUILD_DIR`, and `CONFIG` are overridable. Header dependencies use `-MMD -MP`.
+The static archive is created deterministically with `ar rcsD`. The installed
+executable is `$(DESTDIR)$(PREFIX)/bin/linuxbook`.
 
 `make build-book`, `make validate`, `make toc`, and `make index` invoke the
-corresponding CLI commands using `CONFIG` (default `book/book.conf`). They are
-wired end-to-end but exit with status 3 in Milestone 1 because the parser and
-publishing stages are not implemented yet. They are not no-op targets.
+corresponding CLI commands using `CONFIG` (default `book/book.conf`). They
+require a book source directory with chapter files; the repository does not
+ship any.
 
-### Sanitizers
+### Sanitizers and static analysis
 
 ```sh
 make clean
 make CC=clang SANITIZE=address,undefined test
 ```
 
-`SANITIZE=address,undefined` adds `-fsanitize=address,undefined` to compilation
-and linking. On the development machine used for Milestone 1, GCC 14 did not have
-`libasan`/`libubsan` installed, while Clang 21 did; the Clang sanitizer run passed
-all tests. With a complete GCC runtime, `make SANITIZE=address,undefined test`
-works without changing `CC`.
+`SANITIZE=address,undefined` adds `-fsanitize=address,undefined
+-fno-omit-frame-pointer` to project compilation and linking (including the
+vendored parser). On the machine used for development, GCC 14 lacked the
+`libasan`/`libubsan` runtime libraries, while Clang 21 had working runtimes; the
+Clang sanitizer run passed all tests including leak checking. With a complete
+GCC runtime, `make SANITIZE=address,undefined test` works without changing `CC`.
 
-`make CFLAGS="-O0 -g -fanalyzer" BUILD_DIR=build-analyzer all` is also supported
-and produced no GCC static-analyzer findings for the Milestone 1 sources.
+```sh
+make clean
+make CFLAGS="-O0 -g -fanalyzer" BUILD_DIR=build/analyzer all
+```
+
+produced no GCC static-analyzer findings for the project sources.
 
 ## Testing
 
@@ -138,30 +170,36 @@ and produced no GCC static-analyzer findings for the Milestone 1 sources.
 make test
 ```
 
-Unit tests are standalone C executables under `tests/unit/`, one per module, built
-against `build/liblinuxbook.a`. They use the header-only harness in
-`tests/unit/test_harness.h` and report per-suite check counts.
+Unit tests are standalone C executables under `tests/unit/`, built against
+`build/liblinuxbook.a` using the header-only harness in `tests/unit/test_harness.h`.
 
-| Suite | Focus |
-| --- | --- |
-| `test_error.c` | Status names, diagnostic formatting/truncation, file/line output, clearing, NULL tolerance. |
-| `test_memory.c` | Zero-sized allocations, zeroed calloc, multiplication overflow, failed realloc preserving the old block, bounded duplication. |
-| `test_string.c` | Growth, formatting, clear/reserve semantics, overflow, embedded state invariants, defensive NULL handling. |
-| `test_vector.c` | Typed growth, bounds checks, pop/clear/free, large reserve failure, zero element size rejection. |
-| `test_path.c` | Absolute normalization, `..` clamping at `/`, directory extraction, base-relative resolution, invalid arguments. |
-| `test_config.c` | Defaults, comments, CRLF, whitespace, literal `#`, path resolution, unknown/duplicate/malformed keys with line numbers, missing files, state cleanup after failure, print order. |
-| `test_html_parser.c` | Missing production backend, invalid backend descriptors, backend callback dispatch, document lifetime, backend error propagation, contract violation detection, parser reuse after failure. |
+| Suite | Checks | Focus |
+| --- | ---: | --- |
+| `test_error.c` | 34 | Status names, diagnostics, formatting/truncation, printing. |
+| `test_memory.c` | 33 | Zero-size allocation, overflow-safe arrays, failed realloc, bounded duplication. |
+| `test_string.c` | 46 | Growth, formatting, clear/reserve, overflow, defensive NULL handling. |
+| `test_vector.c` | 49 | Typed growth, bounds, pop/clear/free, overflow and zero element size. |
+| `test_path.c` | 57 | Normalization, `..` at root, directory extraction, base-relative resolution. |
+| `test_config.c` | 84 | Defaults, comments, CRLF, literal `#`, path resolution, diagnostics, failure cleanup. |
+| `test_document.c` | 42 | Gumbo backend, tree structure, entities, malformed HTML repair, serialization escaping, iterative deep free. |
+| `test_html_parser.c` | 54 | Default backend selection, mock backend dispatch, backend contract violations, parser reuse. |
+| `test_metadata.c` | 26 | `data-*` extraction, whitespace normalization, prerequisite list parsing, replacement. |
+| `test_book.c` | 78 | Chapter discovery/sorting, index document loading, lookup, missing/empty directories, validation diagnostics. |
+| `test_render.c` | 41 | Escaping, page shell, chapter navigation, TOC text/page, full build output, generated search index. |
+| `test_search.c` | 35 | Index construction, script exclusion, prefix queries, multi-term coverage, ranking, persistence. |
+| `test_kernel.c` | 41 | Macro/tag/typedef/function extraction, comment/string skipping, recursive symbol lookup, error paths. |
 
-`tests/integration/cli_test.sh` drives the built binary as a black box: help and
-version, usage errors, `config` with relative/absolute/dotted paths, missing,
-unknown, and malformed config files, arity checks, and the exit-3 diagnostics for
-unavailable commands. The script never writes into the repository; it uses a
-temporary directory removed by a trap.
+Total: **620 unit checks**. `tests/integration/cli_test.sh` drives the built
+binary as a black box against temporary fixture books and kernel trees: config
+handling, usage errors, validation success/failure, TOC, indexing, search,
+build output files, per-chapter rendering, analyzer commands, and config
+precedence on failure. It never writes into the repository and removes its
+temporary directory with a trap.
 
-To run a single unit test after building:
+Run a single unit test or the integration script directly after building:
 
 ```sh
-./build/tests/unit/test_config
+./build/tests/unit/test_book
 sh tests/integration/cli_test.sh "$PWD/build/bin/linuxbook"
 ```
 
@@ -176,217 +214,341 @@ The parser accepts UTF-8/ASCII text with one `key = value` setting per line.
 - Keys are case-sensitive and may appear at most once. Unknown, duplicate, empty,
   or malformed entries are errors.
 - Values are non-empty. Quoting is not processed; quotes are literal characters.
-- Relative directory values are resolved against the directory containing the
-  configuration file and normalized lexically (`.` and `..` components are folded,
-  including at the root). The paths are absolute but need not exist yet.
-- The configuration file path itself is also made absolute relative to the current
+- Relative directory values resolve against the directory containing the
+  configuration file and are normalized lexically (`.` and `..` are folded,
+  including at the root). Paths are absolute but need not exist yet.
+- The configuration file path itself is made absolute relative to the current
   working directory.
 
 | Key | Required | Default | Meaning |
 | --- | --- | --- | --- |
 | `title` | no | `Linux Internals` | Book title, stored verbatim. |
 | `language` | no | `en` | Book language tag, stored verbatim. |
-| `source_dir` | no | `book` | Directory containing book source documents. |
-| `output_dir` | no | `output` | Directory for generated HTML output. |
-| `kernel_source_dir` | no | unset | Optional Linux kernel source tree. |
+| `source_dir` | no | `book` | Directory containing `chapters/*.html` and optional `index.html`. |
+| `output_dir` | no | `output` | Directory for generated HTML, CSS, TOC, and search index. |
+| `kernel_source_dir` | no | unset | Optional Linux kernel source tree for `inspect-symbol`/`inspect-file`. |
 
-A failed `lb_config_load()` releases all partial state and leaves the `lb_config`
-zeroed. Diagnostics identify the bad configuration line, for example:
+A failed `lb_config_load()` releases partial state and leaves the config zeroed.
+Diagnostics identify the bad configuration line, for example:
 
 ```text
-linuxbook: error: configuration: /path/book.conf:2: unknown key 'titel' (engine/src/config.c:213)
+linuxbook: error: configuration: /path/book.conf:2: unknown key 'titel' (engine/src/config.c:214)
 ```
 
-The trailing parenthesized location is the linuxbook source site that detected the
-problem; the configuration file and line are at the start of the message. The exact
-source line number can differ by compiler when a diagnostic macro invocation spans
-several source lines.
+The trailing parenthesized location is the engine source site that detected the
+problem and can shift as the source changes; the configuration file and line are
+at the start of the message and are the stable part for users.
+
+## Writing book sources
+
+A book source directory contains `chapters/` with one HTML5 file per chapter
+(sorted by base filename) and an optional `index.html` landing page. Only
+regular `*.html` files directly inside `chapters/` are loaded; hidden names are
+ignored. Each chapter file must contain an `<article class="chapter">`:
+
+```html
+<article class="chapter" id="memory-management"
+         data-chapter="2"
+         data-category="Memory"
+         data-complexity="2"
+         data-prerequisites="intro,physical-memory"
+         data-kernel-symbol="kmalloc"
+         data-kernel-file="mm/slab.c"
+         data-kernel-version="6.8">
+  <h1>Memory Management</h1>
+  <p class="chapter-description">One-sentence summary used in the TOC.</p>
+  ...
+</article>
+```
+
+| Attribute | Meaning | Validation |
+| --- | --- | --- |
+| `id` (article) | Chapter id and output page name | Required; lowercase `a-z`, `0-9`, `-`, `_`; unique across chapters. |
+| `<h1>` | Chapter title | Required; whitespace collapsed. |
+| `.chapter-description` | Optional TOC description | Whitespace collapsed. |
+| `data-chapter` | Chapter number/label | Required. |
+| `data-category` | TOC grouping and display category | Required. |
+| `data-complexity` | `1`–`5` | Optional; if present must be one digit `1`–`5`. |
+| `data-prerequisites` | Comma-separated chapter ids | Optional; every id must exist and must not be the chapter itself. |
+| `data-kernel-symbol`, `data-kernel-file`, `data-kernel-version` | Kernel cross-reference metadata | Optional, stored trimmed. |
+
+Non-empty attribute values are trimmed of leading/trailing ASCII whitespace;
+whitespace-only values count as unset. Chapters are rendered from their
+`<article class="chapter">` element, preserving its attributes and contents.
+The optional `index.html` body contents are embedded in the generated landing
+page; without it, a generated overview lists the chapters.
+
+### Validation rules
+
+`linuxbook validate` (and `build` before writing anything) reports every
+problem in one pass and exits 1 if any error exists:
+
+- every chapter file has an `<article class="chapter">`;
+- chapter id is present, valid, and unique;
+- chapter has an `<h1>` title, `data-chapter`, and `data-category`;
+- `data-complexity` is `1`–`5` when present;
+- every prerequisite names an existing chapter and not itself;
+- element `id` values are unique within each document (chapters and index);
+- same-document `href="#fragment"` links resolve to an existing id.
+
+Diagnostics use `linuxbook: error: <source>: <message>` and source is the
+chapter filename (or the index path).
+
+## HTML parser backend
+
+The publishing engine never parses HTML itself: it talks only to the replaceable
+`lb_html_parser_backend` vtable declared in `engine/include/html_parser.h`.
+
+- **Production backend:** Gumbo, a pure-C HTML5 parser implementing the WHATWG
+  tree-construction algorithm, vendored unmodified from
+  `https://github.com/google/gumbo-parser` at commit
+  `6fd66040a8eecdb1359a6de221f3f9325cf52ba6` (Apache-2.0; see
+  `third_party/gumbo/COPYING`). It is compiled as a separate, warning-relaxed
+  group (`-std=gnu99 -O2 -w`); the adapter `engine/src/html_gumbo.c` and all
+  project code remain under the strict C17 warning policy.
+- **Backend-independent tree:** `engine/include/document.h` defines
+  `lb_html_document` and `lb_node` (`DOCUMENT`, `ELEMENT`, `TEXT`, `COMMENT`).
+  Gumbo nodes are converted into this engine-owned tree and the Gumbo output is
+  released immediately after parsing. Callers never see Gumbo types.
+- **Wrapper checks:** `lb_html_parser_parse()` validates that a successful
+  backend returned a document with a `LB_NODE_DOCUMENT` root; contract
+  violations become `LB_ERR_INTERNAL` and any partial document is freed. A
+  failed backend call frees an unexpected returned document and leaves the
+  output NULL; the parser remains reusable.
+- **Hardened internals:** conversion is iterative with respect to the document
+  structure it walks (tree destruction is iterative and safe for very deep
+  malformed input), and all strings are copied. `lb_node_serialize()` emits
+  HTML5 with proper text/attribute escaping, leaf void elements without closing
+  tags, and raw text for `<script>`/`<style>`.
+
+Tests exercise the boundary with a mock backend (lifecycle, invalid descriptors,
+backend failures, missing/rootless documents) as well as the real Gumbo backend
+with malformed HTML.
+
+## Search index format
+
+`linuxbook index` and `build` write `output_dir/search-index.tsv`, a UTF-8
+tab-separated text file:
+
+```text
+# linuxbook-search-index 1
+C	<chapter_id>	<title>	<url>
+T	<term>	<chapter_id>	<count>
+```
+
+Terms are lower-cased ASCII alphanumeric words of length at least two, taken
+from every text node of each chapter's `<article>`; comments and
+`<script>`/`<style>`/`<template>` contents are excluded. Each text node is
+tokenized separately so adjacent elements do not merge words. Query words
+match term prefixes case-insensitively; every query word must match a term in a
+chapter for that chapter to be returned. Results are ranked by total matching
+occurrences (descending), then chapter order, and printed as:
+
+```text
+<chapter_id>	<title>	<score>	<url>
+```
+
+`search` prints `linuxbook: error: search: no search index at '...' (run
+'linuxbook index' or 'linuxbook build' first)` and exits 1 when no index exists.
+
+## Kernel source analyzer
+
+The analyzer performs lexical C inspection and is explicitly **not** a compiler
+or preprocessor:
+
+- tokenizes identifiers and punctuation; skips `//` and `/* ... */` comments,
+  string and character literals, and preprocessor directives except `#define`;
+- captures macro names, `struct`/`union`/`enum` tags, simple `typedef` names,
+  and top-level function declarations and definitions (brace depth zero);
+- `inspect-file PATH` resolves `PATH` against `kernel_source_dir` (or accepts
+  an absolute path) and prints `line<TAB>kind<TAB>name`;
+- `inspect-symbol SYMBOL` recursively walks regular `.c` and `.h` files in sorted
+  order (skipping hidden entries and symlinks) and prints `file:line: kind`
+  where kind is `macro`, `tag`, `declaration`, `function`, or `reference`. Exact
+  symbol-name occurrences inside comments and literals are not reported.
+
+Both commands require `kernel_source_dir` to be set; otherwise they fail with
+an explicit diagnostic. They do not preprocess includes, evaluate macros, build
+a call graph, or resolve types.
 
 ## Architecture and design decisions
 
 ```text
-book source (HTML5, later milestones)
+book source (HTML5)
         |
         v
-HTML parser boundary (html_parser.h)  <-- replaceable backend; Lexbor planned
+Gumbo backend (third_party/gumbo) -> lb_html_parser wrapper
         |
         v
-document model / validation / index / renderer (Milestones 2-3)
+engine-owned lb_html_document tree (document.c)
+        |
+        +--> metadata.c (data-* chapter metadata)
+        +--> chapter.c  (discovery, index.html, lookup)
+        +--> validation.c (IDs, links, metadata, prerequisites)
+        +--> render.c   (serialization, pages, TOC, full build)
+        +--> search.c   (inverted index, TSV persistence, ranked queries)
         |
         v
-output/ (complete, standalone offline, print-friendly HTML + assets)
+output/ (standalone offline, print-friendly HTML + CSS + search index)
+
+kernel_source_dir --> kernel_analyzer.c (lexical C scanner)
 ```
 
-Milestone 1 implements the foundation beneath that pipeline:
-
-1. **One core static library, one small executable.** `engine/src/*.c` excluding
-   `main.c` builds `build/liblinuxbook.a`; `main.c` is the only CLI entry point.
-   Later tools and tests link the same library. Public headers live in
+1. **One core static library, one small executable.** `engine/src/*.c`
+   excluding `main.c` plus the vendored parser build `build/liblinuxbook.a`;
+   `main.c` is the only CLI entry point. Public headers are in
    `engine/include/`, separate from implementations.
-2. **Parser boundary, not a parser stub.** `lb_html_parser_backend` is a vtable
-   with `create`, `destroy`, `parse`, and `document_destroy` callbacks. The wrapper
-   validates backend descriptors, owns parser state, clears output pointers on
-   failure, and turns a contract violation (success with no document) into
-   `LB_ERR_INTERNAL`. `lb_html_document` is opaque so callers do not depend on the
-   backend's tree type. The default backend function currently returns `NULL`;
-   Milestone 2 plugs Lexbor in there and fills the engine-owned document model.
-   The tests exercise the boundary with a mock backend.
-3. **Explicit ownership.** `lb_string`, `lb_vector`, `lb_config`, path outputs, and
-   parser/documents all document who frees what. Error objects and `lb_error`
-   diagnostics own no heap memory, so error paths cannot leak. Allocation wrappers
-   centralize overflow checks and always leave the old block intact when a resize
-   fails.
-4. **No mutable global state in the library or CLI.** State is passed explicitly.
-   The only static mutable object is a lifecycle log in `test_html_parser.c`, which
-   exists solely because the backend `create` callback has no user-data parameter.
-5. **Header names and libc.** The public header `engine/include/string.h` would
-   shadow libc's `<string.h>` if the directory were passed with `-I`. The Makefile
-   uses `-iquote engine/include` instead: quoted project includes (`"string.h"`,
-   `"error.h"`) find engine headers, while angle-bracket system includes
-   (`<string.h>`, `<stdlib.h>`) still find libc. No renaming hacks are needed.
-6. **No naive HTML processing.** Nothing in the project tokenizes or "parses" HTML
-   with string searches or regular expressions. Milestone 1 does no HTML
-   processing at all; Milestone 2 must integrate a standards-aware HTML5 parser
-   behind the boundary.
-7. **Lexical paths, no filesystem surprises.** Configuration paths are resolved and
-   normalized without requiring targets to exist; `output_dir` is allowed to be
-   absent before a build. Files are only opened for the configuration file itself.
-8. **Reproducible, strict build.** Required warning/standard flags are appended to
-   caller-provided flags rather than replaced. `-MMD -MP` dependency tracking
-   avoids stale objects. The library is archived deterministically (`ar rcsD`).
-   Builds do not fetch code or require Python.
-
-### Error and allocation conventions
-
-- Functions that can fail return `lb_status`; `LB_OK` is zero.
-- An optional trailing `lb_error *` receives a diagnostic. Passing `NULL` discards
-  it safely. A function does not clear the error object on success, so inspect the
-  error only when the returned status is not `LB_OK`; call `lb_error_clear()` first
-  if the object is reused for several calls.
-- `LB_ERROR_SET(error, code, fmt, ...)` records the caller's `__FILE__` and
-  `__LINE__`. Messages longer than 511 bytes are truncated and NUL-terminated.
-- Allocation helpers in `memory.h` return `NULL` on failure and never abort the
-  process. An allocation of zero bytes still returns a unique pointer when
-  successful.
-- `lb_vector_at()` returns `NULL` for out-of-range access; pointers into a vector
-  are invalidated by growth.
+2. **Explicit ownership everywhere.** `lb_string`, `lb_vector`, `lb_config`,
+   path outputs, chapter lists/chapters, diagnostic lists, documents/nodes, and
+   search indexes all document who frees what. Parse and load failures release
+   partial state. Container growth invalidates returned element pointers, as
+   documented in headers.
+3. **Errors without hidden allocation.** `lb_status` returns `LB_OK` (zero) on
+   success. `lb_error` is a caller-owned inline 512-byte message plus source
+   `file:line`; optional trailing `lb_error *` arguments accept NULL. Error
+   state is read only when a call fails.
+4. **No mutable globals in production code.** State is passed explicitly. The
+   only static mutable object is a lifecycle log in `test_html_parser.c`, since
+   backend create callbacks receive no user-data pointer. The Gumbo backend
+   keeps all per-parse state in its per-parse output object.
+5. **No naive HTML processing.** No regex or string-search HTML parser exists.
+   Gumbo handles HTML5 parsing; the engine serializes its own validated tree
+   with escaping.
+6. **Header-name isolation.** `-iquote engine/include` lets the project have
+   `string.h` without shadowing libc's `<string.h>`; quoted project includes
+   find engine headers while angle-bracket system includes find libc.
+7. **Lexical paths, no filesystem surprises.** Config paths are resolved and
+   normalized without requiring targets to exist. Output directories are
+   created on demand by `build`/`index`; a failed validation/build does not
+   create output.
+8. **Deterministic, offline output.** No fetching, no timestamps, no scripts
+   injected by the renderer, embedded screen/print CSS, deterministic `ar`.
 
 ## Repository layout
 
 ```text
-linux-internals/
+.
 ├── README.md
 ├── LICENSE
 ├── Makefile
 ├── .gitignore
 ├── book/
-│   ├── book.conf                  # effective configuration for the book
-│   └── chapters/                  # chapter HTML files arrive in later milestones
+│   ├── book.conf                  # effective configuration
+│   └── chapters/.gitkeep          # intentionally no chapters yet
 ├── assets/
-│   ├── css/                       # main.css, print.css, code.css (later)
-│   ├── images/                    # (later)
-│   └── diagrams/                  # (later)
+│   ├── css/.gitkeep               # reserved; build emits embedded main.css
+│   ├── images/.gitkeep            # reserved for future book assets
+│   └── diagrams/.gitkeep          # reserved for future book assets
 ├── engine/
 │   ├── include/
+│   │   ├── chapter.h
 │   │   ├── config.h
+│   │   ├── document.h
 │   │   ├── error.h
+│   │   ├── file.h
+│   │   ├── html_gumbo.h
 │   │   ├── html_parser.h
+│   │   ├── kernel_analyzer.h
 │   │   ├── memory.h
+│   │   ├── metadata.h
 │   │   ├── path.h
+│   │   ├── render.h
+│   │   ├── search.h
 │   │   ├── string.h
+│   │   ├── validation.h
 │   │   └── vector.h
 │   └── src/
+│       ├── chapter.c
 │       ├── config.c
+│       ├── document.c
 │       ├── error.c
+│       ├── file.c
+│       ├── html_gumbo.c
 │       ├── html_parser.c
+│       ├── kernel_analyzer.c
 │       ├── main.c
 │       ├── memory.c
+│       ├── metadata.c
 │       ├── path.c
+│       ├── render.c
+│       ├── search.c
 │       ├── string.c
+│       ├── validation.c
 │       └── vector.c
-├── kernel-analyzer/               # scanner, symbol/source index, dependencies (M4)
-│   ├── include/
-│   └── src/
-├── tools/                         # build-book, validate-book, generate-toc, ... (M3-M4)
+├── kernel-analyzer/               # reserved directory; implementation is in engine/
+├── tools/                         # reserved directory; CLI/Make drive the tools
+├── third_party/
+│   └── gumbo/                     # vendored Gumbo sources + COPYING + README.linuxbook
 ├── tests/
 │   ├── unit/
 │   │   ├── test_harness.h
+│   │   ├── test_book.c
 │   │   ├── test_config.c
+│   │   ├── test_document.c
 │   │   ├── test_error.c
 │   │   ├── test_html_parser.c
+│   │   ├── test_kernel.c
 │   │   ├── test_memory.c
+│   │   ├── test_metadata.c
 │   │   ├── test_path.c
+│   │   ├── test_render.c
+│   │   ├── test_search.c
 │   │   ├── test_string.c
 │   │   └── test_vector.c
 │   ├── integration/
 │   │   └── cli_test.sh
-│   └── fixtures/
-├── build/                         # generated objects, library, binary (ignored)
+│   └── fixtures/.gitkeep
+├── build/                         # generated objects, library, binary, tests (ignored)
 └── output/                        # generated book output (ignored)
 ```
 
-The planned future headers (`document.h`, `tokenizer.h`, `ast.h`, `chapter.h`, etc.)
-are **not** present as empty placeholders; each is added with real implementation
-and tests in its milestone.
-
 ## Current limitations
 
-These are intentionally outside Milestone 1:
+- **No book content.** There are no chapter HTML files, landing page, images, or
+  diagrams under `book/`; the repository intentionally contains systems only.
+  The full pipeline is tested with temporary fixtures, not with real chapters.
+  `make build-book` on the default config fails with "no .html chapter files
+  found" until chapters are added.
+- **No CSS source assets are shipped in `assets/`.** The build writes a single
+  embedded screen/print stylesheet to `output/assets/css/main.css`; separate
+  `print.css`/`code.css`, custom themes, and copying of `assets/images` or
+  `assets/diagrams` are not implemented.
+- **Renderer scope.** Pages use a fixed shell (header, main, footer,
+  previous/next nav, stylesheet link); there is no template override system,
+  syntax highlighting, MathML/LaTeX processing, diagram rendering, or asset
+  pipeline. Raw `<script>`/`<style>` elements in chapter content are serialized
+  as authored.
+- **Validation scope.** Only metadata, ids, same-document fragment links, and
+  prerequisites are checked. Cross-file links, external URLs, image paths,
+  heading hierarchy, and duplicate titles are not validated.
+- **Search is lexical.** Prefix matching over lower-cased ASCII words; no
+  stemming, stop-word removal, phrase queries, ranking normalization, or
+  Unicode case folding. Non-ASCII words are split at non-ASCII bytes.
+- **Kernel analyzer is lexical.** No preprocessing, macro expansion, type
+  resolution, call graph, or full expression parsing; complex declarations may
+  be missed and only simple `typedef`s are recognized. `inspect-symbol` scans the
+  whole tree on each run and does not build a persistent index. C++/assembly is
+  not analyzed.
+- **Configuration is intentionally flat.** No includes, environment expansion,
+  or quoted values.
+- **Sanitizer availability depends on the host runtime libraries.** See
+  [Sanitizers and static analysis](#sanitizers-and-static-analysis).
+- **No man page or shell completions.** `make install` installs only the binary.
 
-- **No HTML5 parser backend is linked.** `lb_html_parser_default_backend()` returns
-  `NULL`; `lb_html_parser_create(NULL, ...)` returns `LB_ERR_UNSUPPORTED`.
-  Consequently `build`, `validate`, `toc`, `index`, `search`, and `chapter` exit
-  with status 3.
-- **No book chapters, index page, CSS, or diagrams are authored yet.** Only the
-  book configuration file exists under `book/`; `assets/` and `book/chapters/` are
-  reserved by empty directories.
-- **No document model, metadata extraction, chapter discovery, TOC generation,
-  link/image validation, indexing, or rendering.** These belong to Milestones 2-3.
-- **No kernel analyzer or kernel source tree scanner.** `kernel-analyzer/` and
-  `tools/` contain only placeholders for their future files.
-- **No install-time man page or shell completions.** `make install` installs the
-  `linuxbook` binary only.
-- Configuration parsing is deliberately small (flat `key = value`, no includes, no
-  environment expansion, no quoted values). It can be extended later without
-  changing callers.
-- Sanitizer availability depends on the compiler runtime installed on the host;
-  see [Sanitizers](#sanitizers).
+## What remains
 
-## Milestones
+The engine and analyzer stages are implemented and covered by tests. The
+remaining work is content and release hardening, not new engine scaffolding:
 
-- **Milestone 1 — Project foundation (complete):** directory structure, Makefile,
-  CLI, config, errors, memory/string/vector/path utilities, HTML parser interface,
-  unit and integration tests.
-- **Milestone 2 — HTML integration (next):** integrate Lexbor (or another
-  standards-aware C HTML5 parser) as the default backend; load HTML documents;
-  build a backend-independent document representation; discover chapters; extract
-  `<article>` metadata (`data-chapter`, `data-category`, `data-kernel-symbol`,
-  `data-kernel-file`, `data-kernel-version`, `data-complexity`,
-  `data-prerequisites`); make `linuxbook build` load and report parsed documents.
-- **Milestone 3 — Publishing engine:** document model, TOC, link/image validation,
-  duplicate-ID and metadata validation, search index, `validate`/`toc`/`index`/
-  `search`/`chapter` commands, complete/offline/print HTML output and CSS.
-- **Milestone 4 — Kernel analyzer:** staged C lexical scanning, comment/string
-  handling, token extraction, symbol/reference/source indexes, `inspect-symbol`
-  and `inspect-file`.
-- **Milestone 5 — Book content:** the full Linux internals chapter sequence, kernel
-  source references verified against a stated kernel version, diagrams, examples,
-  exercises, and review.
-- **Milestone 6 — Quality and release:** complete test coverage, sanitizer runs,
-  offline/print verification, documentation, and release packaging.
+1. Author the actual book chapters as HTML5 with the metadata contract above,
+   plus the landing page and assets; validate and build with the existing
+   commands.
+2. Extend any authoring-specific needs that emerge from real chapters, with
+   tests and documentation updates.
+3. Release packaging (man page/completions), if desired.
 
-### Exact next milestone
+## License and third-party notices
 
-**Milestone 2 — HTML integration.** Start by adding the HTML5 backend behind
-`lb_html_parser_backend` (Lexbor preferred; record the exact upstream version) and
-testing it against well-formed and malformed inputs. Then add the engine's
-document model, source-loading API, chapter discovery over `book/index.html` and
-`book/chapters/*.html`, and metadata extraction. Wire `linuxbook build` to load,
-discover, and report chapters (still without claiming to generate the final
-publishing outputs, which begin in Milestone 3). Add fixture documents under
-`tests/fixtures/`, parser/discovery/metadata unit tests, and a new integration
-case. Update this README and keep all existing Milestone 1 tests passing.
-
-## License
-
-MIT; see [`LICENSE`](LICENSE).
+Project code is MIT; see [`LICENSE`](LICENSE). The vendored Gumbo HTML5 parser is
+Apache-2.0; see `third_party/gumbo/COPYING` and `third_party/gumbo/README.linuxbook`
+for provenance (upstream commit `6fd66040a8eecdb1359a6de221f3f9325cf52ba6`).

@@ -60,7 +60,7 @@ expect_stdout_contains "--help output lists config" "config              Load an
 
 expect_status 0 "command help succeeds" -- "$BIN" help build
 expect_stdout_contains "command help shows usage" "Usage: linuxbook build"
-expect_stdout_contains "command help shows status" "not available yet"
+expect_stdout_contains "command help shows status" "available in this build"
 
 expect_status 2 "missing command is a usage error" -- "$BIN"
 expect_stdout_empty "usage error writes no stdout"
@@ -153,35 +153,176 @@ if [ "$?" -ne 0 ]; then
     FAILURES=$((FAILURES + 1))
 fi
 
-# --- Commands that are intentionally unavailable in Milestone 1 -----------
-expect_status 3 "build reports missing HTML backend" -- "$BIN" --config "$WORK/custom.conf" build
-expect_stdout_empty "unavailable build writes no stdout"
-expect_stderr_contains "build diagnostic mentions HTML5" "no HTML5 parser backend is linked"
-expect_stderr_contains "build diagnostic names command" "'build' is not available"
+# --- Publishing pipeline on a temporary fixture book ----------------------
+BOOK="$WORK/book"
+KERNEL="$WORK/kernel"
+mkdir -p "$BOOK/chapters" "$KERNEL/include"
+cat >"$BOOK/book.conf" <<EOF
+# Integration fixture book; the repository itself ships no chapters.
+title = Systems Test Book
+language = en
+source_dir = .
+output_dir = ../published
+kernel_source_dir = ../kernel
+EOF
+cat >"$BOOK/index.html" <<'EOF'
+<!doctype html><html><body><main><h1>Welcome</h1><p>Welcome to the systems test.</p></main></body></html>
+EOF
+cat >"$BOOK/chapters/01-intro.html" <<'EOF'
+<article class="chapter" id="intro" data-chapter="1" data-category="Foundations" data-complexity="1">
+<h1>Introduction</h1>
+<p class="chapter-description">Start here.</p>
+<p id="first">See <a href="#first">this paragraph</a>.</p>
+</article>
+EOF
+cat >"$BOOK/chapters/02-memory.html" <<'EOF'
+<article class="chapter" id="memory" data-chapter="2" data-category="Memory" data-complexity="2" data-prerequisites="intro" data-kernel-symbol="kmalloc">
+<h1>Memory Management</h1>
+<p>Memory management and virtual memory.</p>
+</article>
+EOF
 
-for command in validate toc index; do
-    expect_status 3 "$command reports unavailability" -- "$BIN" --config "$WORK/custom.conf" "$command"
-    expect_stdout_empty "unavailable $command writes no stdout"
-    expect_stderr_contains "$command diagnostic context" "not implemented"
-done
+expect_status 0 "validate accepts a valid fixture book" -- "$BIN" --config "$BOOK/book.conf" validate
+expect_stdout_contains "validate reports the chapter count" "ok - 2 chapter(s) validated"
 
-expect_status 3 "search reports unavailability" -- "$BIN" --config "$WORK/custom.conf" search "memory management"
-expect_stderr_contains "search diagnostic names index" "generated index"
+expect_status 0 "toc lists chapters" -- "$BIN" --config "$BOOK/book.conf" toc
+expect_stdout_contains "toc includes the first chapter" "1  Introduction  [Foundations]  intro"
+expect_stdout_contains "toc includes the second chapter" "2  Memory Management  [Memory]  memory"
 
-expect_status 2 "unavailable command still checks arity" -- "$BIN" --config "$WORK/custom.conf" chapter
-expect_stderr_contains "chapter arity diagnostic" "wrong number of arguments for 'chapter'"
+expect_status 0 "index builds the search index" -- "$BIN" --config "$BOOK/book.conf" index
+expect_stdout_contains "index names its output" "search-index.tsv"
 
-expect_status 3 "chapter reports unavailability" -- "$BIN" --config "$WORK/custom.conf" chapter process-management
-expect_status 3 "inspect-symbol reports unavailability" -- "$BIN" --config "$WORK/custom.conf" inspect-symbol task_struct
-expect_status 3 "inspect-file reports unavailability" -- "$BIN" --config "$WORK/custom.conf" inspect-file include/linux/sched.h
-
-expect_status 1 "unavailable command loads config first" -- "$BIN" --config "$WORK/missing.conf" build
-expect_stderr_contains "missing config reported before unavailability" "cannot open configuration"
-
-# An unavailable command must not claim success or write a partial artifact.
-if [ -e "$WORK/out" ]; then
-    fail "unavailable build created an output directory"
+expect_status 0 "search finds indexed chapters" -- "$BIN" --config "$BOOK/book.conf" search "memory"
+expect_stdout_contains "search result links the chapter" "chapters/memory.html"
+if grep -Fq "chapters/intro.html" "$WORK/stdout"; then
+    fail "search returned a chapter without the query term"
 fi
+
+expect_status 0 "search requires every query term" -- "$BIN" --config "$BOOK/book.conf" search "memory virtual"
+if grep -Fq "chapters/intro.html" "$WORK/stdout"; then
+    fail "multi-term search returned a chapter missing a term"
+fi
+
+expect_status 1 "search without matches fails" -- "$BIN" --config "$BOOK/book.conf" search "zzzznomatch"
+expect_stderr_contains "search miss diagnostic" "no chapter matches"
+
+cat >"$WORK/noindex.conf" <<EOF
+output_dir = noindex-out
+EOF
+expect_status 1 "search without an index fails" -- "$BIN" --config "$WORK/noindex.conf" search memory
+expect_stderr_contains "missing index diagnostic" "no search index at"
+
+expect_status 0 "build renders the fixture book" -- "$BIN" --config "$BOOK/book.conf" build
+expect_stdout_contains "build reports chapters" "built 2 chapter(s) into $WORK/published"
+if [ ! -f "$WORK/published/index.html" ]; then
+    fail "build did not write index.html"
+fi
+if [ ! -f "$WORK/published/toc.html" ]; then
+    fail "build did not write toc.html"
+fi
+if [ ! -f "$WORK/published/chapters/memory.html" ]; then
+    fail "build did not write chapters/memory.html"
+fi
+if [ ! -f "$WORK/published/assets/css/main.css" ]; then
+    fail "build did not write the stylesheet"
+fi
+if [ ! -f "$WORK/published/search-index.tsv" ]; then
+    fail "build did not write the search index"
+fi
+if ! grep -Fq "Welcome to the systems test." "$WORK/published/index.html"; then
+    fail "rendered index page is missing index.html content"
+fi
+if ! grep -Fq 'href="../chapters/intro.html"' "$WORK/published/chapters/memory.html"; then
+    fail "rendered chapter is missing its previous-chapter link"
+fi
+if ! grep -Fq 'data-prerequisites="intro"' "$WORK/published/chapters/memory.html"; then
+    fail "rendered chapter dropped the article attributes"
+fi
+
+expect_status 0 "chapter renders a single chapter" -- "$BIN" --config "$BOOK/book.conf" chapter memory
+expect_stdout_contains "chapter output is a complete HTML document" "<!DOCTYPE html>"
+expect_stdout_contains "chapter output contains its heading" "Memory Management"
+expect_stdout_contains "chapter output links the stylesheet" "../assets/css/main.css"
+
+expect_status 1 "chapter reports an unknown id" -- "$BIN" --config "$BOOK/book.conf" chapter nope
+expect_stderr_contains "unknown chapter diagnostic" "chapter 'nope' not found"
+
+# Invalid metadata, links and prerequisites are collected, and build refuses.
+BN="$WORK/badbook"
+mkdir -p "$BN/chapters"
+cat >"$BN/book.conf" <<EOF
+title = Broken Book
+source_dir = .
+output_dir = ../bad-output
+EOF
+cat >"$BN/chapters/01-bad.html" <<'EOF'
+<article class="chapter" id="Bad ID" data-complexity="9" data-prerequisites="missing">
+<h1>Broken</h1><a href="#missing">nowhere</a><p id="x">a</p><p id="x">b</p>
+</article>
+EOF
+expect_status 1 "validate rejects a broken book" -- "$BIN" --config "$BN/book.conf" validate
+expect_stdout_empty "failed validation writes no stdout"
+expect_stderr_contains "missing chapter number reported" "missing data-chapter"
+expect_stderr_contains "bad complexity reported" "data-complexity must be"
+expect_stderr_contains "missing prerequisite reported" "prerequisite 'missing'"
+expect_stderr_contains "duplicate element id reported" "duplicate element id 'x'"
+expect_stderr_contains "missing fragment reported" "missing fragment '#missing'"
+expect_stderr_contains "validation failure summary" "validation failed"
+
+expect_status 1 "build refuses an invalid book" -- "$BIN" --config "$BN/book.conf" build
+expect_stderr_contains "build reports validation failure" "validation failed"
+if [ -e "$WORK/bad-output" ]; then
+    fail "failed build created an output directory"
+fi
+
+# --- Kernel analyzer on a temporary kernel tree ---------------------------
+cat >"$KERNEL/sample.c" <<'EOF'
+#include <linux/example.h>
+#define MAX_ITEMS 16
+struct task_info { int pid; };
+typedef unsigned long flags_t;
+static int helper(int value);
+static int helper(int value) { return value + MAX_ITEMS; }
+void caller(void) { const char *s = "helper MAX_ITEMS"; /* helper */ helper(1); }
+EOF
+cat >"$KERNEL/include/example.h" <<'EOF'
+struct extra_info { int field; };
+EOF
+
+expect_status 0 "inspect-file scans a kernel source file" -- "$BIN" --config "$BOOK/book.conf" inspect-file sample.c
+expect_stdout_contains "inspect-file reports a macro" "2	macro	MAX_ITEMS"
+expect_stdout_contains "inspect-file reports a struct" "3	struct	task_info"
+expect_stdout_contains "inspect-file reports a typedef" "4	typedef	flags_t"
+expect_stdout_contains "inspect-file reports a function definition" "6	function	helper"
+
+expect_status 0 "inspect-symbol finds occurrences" -- "$BIN" --config "$BOOK/book.conf" inspect-symbol helper
+expect_stdout_contains "inspect-symbol reports the declaration" "sample.c:5: declaration"
+expect_stdout_contains "inspect-symbol reports the definition" "sample.c:6: function"
+expect_stdout_contains "inspect-symbol reports the call" "sample.c:7: reference"
+if grep -Fq "MAX_ITEMS" "$WORK/stdout"; then
+    fail "inspect-symbol mixed in an unrelated symbol"
+fi
+
+expect_status 0 "inspect-symbol scans subdirectories" -- "$BIN" --config "$BOOK/book.conf" inspect-symbol extra_info
+expect_stdout_contains "inspect-symbol reaches headers" "include/example.h:1: tag"
+
+expect_status 1 "inspect-symbol reports unknown symbols" -- "$BIN" --config "$BOOK/book.conf" inspect-symbol no_such_symbol
+expect_stderr_contains "unknown symbol diagnostic" "was not found under"
+
+expect_status 1 "inspect-symbol rejects invalid identifiers" -- "$BIN" --config "$BOOK/book.conf" inspect-symbol 9bad
+expect_stderr_contains "invalid identifier diagnostic" "is not a C identifier"
+
+expect_status 1 "inspect-file reports missing files" -- "$BIN" --config "$BOOK/book.conf" inspect-file nope.c
+expect_stderr_contains "missing kernel file diagnostic" "not found"
+
+expect_status 1 "kernel commands require kernel_source_dir" -- "$BIN" --config "$WORK/custom.conf" inspect-symbol task_struct
+expect_stderr_contains "unset kernel directory diagnostic" "kernel_source_dir is not set"
+
+expect_status 2 "inspect-symbol still validates arity" -- "$BIN" --config "$BOOK/book.conf" inspect-symbol
+expect_stderr_contains "inspect-symbol arity diagnostic" "wrong number of arguments for 'inspect-symbol'"
+
+expect_status 1 "failed command loads config first" -- "$BIN" --config "$WORK/missing.conf" build
+expect_stderr_contains "missing config reported before the command runs" "cannot open configuration"
 
 # --- Default configuration shipped with the repository --------------------
 if [ -f book/book.conf ]; then

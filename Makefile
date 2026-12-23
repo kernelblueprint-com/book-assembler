@@ -4,14 +4,19 @@
 #   make                         build build/bin/linuxbook
 #   make test                    unit tests and CLI integration tests
 #   make SANITIZE=address,undefined test
-#   make build-book              run "linuxbook build" (Milestone 2+)
+#   make build-book              run "linuxbook build" against CONFIG
 #   make install PREFIX=/usr/local
+#   make uninstall PREFIX=/usr/local DESTDIR=...
 
 CC ?= cc
 AR ?= ar
 INSTALL ?= install
 PREFIX ?= /usr/local
 DESTDIR ?=
+BINDIR ?= $(PREFIX)/bin
+MANDIR ?= $(PREFIX)/share/man
+BASHCOMPLETIONDIR ?= $(PREFIX)/share/bash-completion/completions
+ZSHCOMPLETIONDIR ?= $(PREFIX)/share/zsh/site-functions
 VERSION := 0.1.0
 SANITIZE ?=
 
@@ -75,7 +80,7 @@ TEST_BINS := $(patsubst tests/unit/%.c,$(TEST_BIN_DIR)/%,$(TEST_SRCS))
 
 .DEFAULT_GOAL := all
 .DELETE_ON_ERROR:
-.PHONY: all clean distclean test install build-book validate toc index
+.PHONY: all clean distclean test install uninstall build-book validate toc index
 
 all: $(BIN)
 
@@ -113,7 +118,9 @@ test: $(BIN) $(TEST_BINS)
 		"$$test_bin"; \
 	done; \
 	printf '%s\n' "== tests/integration/cli_test.sh"; \
-	sh tests/integration/cli_test.sh "$(abspath $(BIN))"
+	sh tests/integration/cli_test.sh "$(abspath $(BIN))"; \
+	printf '%s\n' "== tests/integration/release_test.sh"; \
+	sh tests/integration/release_test.sh "$(abspath $(BIN))"
 
 build-book: $(BIN)
 	"$(BIN)" --config "$(CONFIG)" build
@@ -128,8 +135,20 @@ index: $(BIN)
 	"$(BIN)" --config "$(CONFIG)" index
 
 install: $(BIN)
-	$(INSTALL) -d "$(DESTDIR)$(PREFIX)/bin"
-	$(INSTALL) -m 755 "$(BIN)" "$(DESTDIR)$(PREFIX)/bin/linuxbook"
+	$(INSTALL) -d "$(DESTDIR)$(BINDIR)"
+	$(INSTALL) -m 755 "$(BIN)" "$(DESTDIR)$(BINDIR)/linuxbook"
+	$(INSTALL) -d "$(DESTDIR)$(MANDIR)/man1"
+	$(INSTALL) -m 644 docs/linuxbook.1 "$(DESTDIR)$(MANDIR)/man1/linuxbook.1"
+	$(INSTALL) -d "$(DESTDIR)$(BASHCOMPLETIONDIR)"
+	$(INSTALL) -m 644 completions/linuxbook.bash "$(DESTDIR)$(BASHCOMPLETIONDIR)/linuxbook"
+	$(INSTALL) -d "$(DESTDIR)$(ZSHCOMPLETIONDIR)"
+	$(INSTALL) -m 644 completions/_linuxbook "$(DESTDIR)$(ZSHCOMPLETIONDIR)/_linuxbook"
+
+uninstall:
+	rm -f "$(DESTDIR)$(BINDIR)/linuxbook" \
+	      "$(DESTDIR)$(MANDIR)/man1/linuxbook.1" \
+	      "$(DESTDIR)$(BASHCOMPLETIONDIR)/linuxbook" \
+	      "$(DESTDIR)$(ZSHCOMPLETIONDIR)/_linuxbook"
 
 clean:
 	rm -rf "$(BUILD_DIR)/obj" "$(BUILD_DIR)/bin" "$(BUILD_DIR)/tests" "$(LIB)"

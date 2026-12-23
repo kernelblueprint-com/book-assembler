@@ -130,6 +130,7 @@ make -j4                     # parallel build
 make clean                   # remove generated object files, tests, binaries
 make distclean               # clean, and remove generated output/ artifacts
 make install PREFIX=/usr/local DESTDIR=/tmp/stage
+make uninstall PREFIX=/usr/local DESTDIR=/tmp/stage
 ```
 
 Project C flags always include `-std=c17 -Wall -Wextra -Wpedantic -Werror` and
@@ -137,6 +138,19 @@ Project C flags always include `-std=c17 -Wall -Wextra -Wpedantic -Werror` and
 `BUILD_DIR`, and `CONFIG` are overridable. Header dependencies use `-MMD -MP`.
 The static archive is created deterministically with `ar rcsD`. The installed
 executable is `$(DESTDIR)$(PREFIX)/bin/linuxbook`.
+
+`make install` also installs the manual page and shell completions:
+
+| File | Default destination |
+| --- | --- |
+| `linuxbook` | `$(PREFIX)/bin/linuxbook` |
+| `docs/linuxbook.1` | `$(PREFIX)/share/man/man1/linuxbook.1` |
+| `completions/linuxbook.bash` | `$(PREFIX)/share/bash-completion/completions/linuxbook` |
+| `completions/_linuxbook` | `$(PREFIX)/share/zsh/site-functions/_linuxbook` |
+
+`BINDIR`, `MANDIR`, `BASHCOMPLETIONDIR`, and `ZSHCOMPLETIONDIR` are
+overridable. `make uninstall` removes exactly those four installed files. The
+man page can be previewed with `man ./docs/linuxbook.1`.
 
 `make build-book`, `make validate`, `make toc`, and `make index` invoke the
 corresponding CLI commands using `CONFIG` (default `book/book.conf`). They
@@ -193,8 +207,11 @@ Total: **620 unit checks**. `tests/integration/cli_test.sh` drives the built
 binary as a black box against temporary fixture books and kernel trees: config
 handling, usage errors, validation success/failure, TOC, indexing, search,
 build output files, per-chapter rendering, analyzer commands, and config
-precedence on failure. It never writes into the repository and removes its
-temporary directory with a trap.
+precedence on failure. `tests/integration/release_test.sh` stages `make install`
+into a temporary `DESTDIR`, checks the binary, man page, and completions (with
+syntax checks when `bash`/`zsh` are available), verifies `make uninstall`, and
+removes its temporary directory with a trap. Neither script writes into the
+repository.
 
 Run a single unit test or the integration script directly after building:
 
@@ -432,6 +449,11 @@ kernel_source_dir --> kernel_analyzer.c (lexical C scanner)
 ├── LICENSE
 ├── Makefile
 ├── .gitignore
+├── docs/
+│   └── linuxbook.1                 # manual page
+├── completions/
+│   ├── linuxbook.bash              # bash completion
+│   └── _linuxbook                  # zsh completion
 ├── book/
 │   ├── book.conf                  # effective configuration
 │   └── chapters/.gitkeep          # intentionally no chapters yet
@@ -496,7 +518,8 @@ kernel_source_dir --> kernel_analyzer.c (lexical C scanner)
 │   │   ├── test_string.c
 │   │   └── test_vector.c
 │   ├── integration/
-│   │   └── cli_test.sh
+│   │   ├── cli_test.sh
+│   │   └── release_test.sh
 │   └── fixtures/.gitkeep
 ├── build/                         # generated objects, library, binary, tests (ignored)
 └── output/                        # generated book output (ignored)
@@ -533,19 +556,18 @@ kernel_source_dir --> kernel_analyzer.c (lexical C scanner)
   or quoted values.
 - **Sanitizer availability depends on the host runtime libraries.** See
   [Sanitizers and static analysis](#sanitizers-and-static-analysis).
-- **No man page or shell completions.** `make install` installs only the binary.
-
 ## What remains
 
-The engine and analyzer stages are implemented and covered by tests. The
-remaining work is content and release hardening, not new engine scaffolding:
+The engine, analyzer, tests, documentation, and release packaging are
+implemented. The only unstarted milestone is book content, which is
+intentionally excluded from the current systems-only scope:
 
 1. Author the actual book chapters as HTML5 with the metadata contract above,
    plus the landing page and assets; validate and build with the existing
    commands.
 2. Extend any authoring-specific needs that emerge from real chapters, with
-   tests and documentation updates.
-3. Release packaging (man page/completions), if desired.
+   tests and documentation updates. Release packaging (man page, bash/zsh
+   completions, staged install/uninstall checks) is already in place.
 
 ## License and third-party notices
 

@@ -1,0 +1,268 @@
+.TH LINUXBOOK 1 "December 2026" "linuxbook 0.1.0" "User Commands"
+.SH NAME
+linuxbook \- pure C publishing engine and kernel source inspector for a Linux internals book
+.SH SYNOPSIS
+.B linuxbook
+.RI [ GLOBAL\ OPTIONS ]
+.I command
+.RI [ arguments ]
+.SH DESCRIPTION
+.B linuxbook
+loads a flat configuration file, discovers semantic HTML5 chapter documents,
+validates their metadata and links, renders a complete offline book, generates
+and queries an offline search index, and inspects C source files or symbol
+occurrences in a Linux kernel source tree.
+.PP
+The engine itself performs no HTML parsing: it uses the vendored Gumbo HTML5
+parser through a replaceable backend interface and converts the result into an
+engine-owned document tree. Book content is supplied by the user; the
+repository ships the systems only.
+.SH GLOBAL OPTIONS
+.TP
+.BR \-\-config " " PATH
+Load configuration from
+.IR PATH .
+The default is
+.BR book/book.conf .
+The path is resolved relative to the current working directory; relative
+directory values inside the file are resolved against the file's directory.
+.TP
+.BR \-\-config= PATH
+Same as
+.BR \-\-config " " PATH .
+.TP
+.BR \-h ", " \-\-help
+Show general help and exit.
+.TP
+.BR \-V ", " \-\-version
+Show the version and exit.
+.SH COMMANDS
+.TP
+.B config
+Load and print the effective configuration in
+.IB key " = " value
+form. Unset optional values print as
+.BR (unset) .
+.TP
+.B build
+Validate the book, then write
+.BR index.html ,
+.BR toc.html ,
+.BR chapters/*.html ,
+.BR assets/css/main.css ,
+and
+.B search-index.tsv
+into the configured output directory.
+.TP
+.B validate
+Check that every chapter has an
+.B <article class="chapter">
+with a valid unique id, a title,
+.B data\-chapter
+and
+.B data\-category
+metadata, valid complexity and prerequisites, unique element ids, and
+resolvable same-document fragment links. Prints every diagnostic and exits 1
+if any error is found.
+.TP
+.B toc
+Print the table of contents as text: chapter number, title, category, and id.
+.TP
+.B index
+Build the offline search index in
+.IR output_dir /search-index.tsv
+without requiring a full build.
+.TP
+.BR search " " QUERY
+Search the generated index. Every whitespace-separated word in
+.I QUERY
+must match a term prefix (ASCII case-insensitive) in a chapter. Results print
+as id, title, score, and url, ranked by score descending then chapter order.
+.TP
+.BR chapter " " CHAPTER_ID
+Render one chapter as a complete standalone HTML page on standard output.
+.I CHAPTER_ID
+may be a chapter id, a source filename such as
+.BR 02-memory.html ,
+or an id without the
+.B .html
+suffix.
+.TP
+.BR inspect\-file " " KERNEL_PATH
+List recognized symbols in one C source or header file under
+.B kernel_source_dir.
+.I KERNEL_PATH
+may be absolute or relative to the kernel source directory. Output lines are
+line number, kind, and name separated by tabs.
+.TP
+.BR inspect\-symbol " " SYMBOL
+Recursively scan
+.B .c
+and
+.B .h
+files under
+.B kernel_source_dir
+for occurrences of the C identifier
+.IR SYMBOL .
+Output lines are
+.IR file : line ": " kind,
+where kind is one of macro, tag, declaration, function, or reference.
+.TP
+.B version
+Print the program version.
+.TP
+.BR help " [" COMMAND ]
+Print general help, or help for one command.
+.SH CONFIGURATION
+The configuration file contains one
+.IB key " = " value
+setting per line. Leading and trailing ASCII whitespace is ignored. A line
+whose first non-whitespace byte is
+.B #
+is a comment; inline comments are not stripped. Keys are case-sensitive,
+unique, and may not be empty. Values may not be empty and are stored verbatim
+without quote processing. Relative directory values are resolved against the
+configuration file's directory and normalized lexically.
+.PP
+Supported keys:
+.TP
+.B title
+Book title. Default:
+.BR "Linux Internals" .
+.TP
+.B language
+Book language tag used in the HTML lang attribute. Default:
+.BR en .
+.TP
+.B source_dir
+Directory containing
+.B chapters/*.html
+and optional
+.BR index.html .
+Default:
+.BR book .
+.TP
+.B output_dir
+Directory for generated HTML, CSS, and the search index. Default:
+.BR output .
+.TP
+.B kernel_source_dir
+Optional Linux kernel source tree used by the inspection commands. Unset by
+default.
+.SH BOOK SOURCE CONTRACT
+Chapter files are regular
+.B .html
+files directly inside
+.IR source_dir /chapters
+and are sorted by base filename. Each file must contain
+.B <article class="chapter">
+with the following attributes and content:
+.TP
+.BR id
+Required. Lowercase letters, digits, hyphen, and underscore only; unique
+across chapters. The id also names the generated page.
+.TP
+.B <h1>
+Required chapter title.
+.TP
+.B data\-chapter
+Required chapter number or label.
+.TP
+.B data\-category
+Required category used for table-of-contents grouping.
+.TP
+.BR data\-complexity
+Optional integer from 1 through 5.
+.TP
+.BR data\-prerequisites
+Optional comma-separated list of existing chapter ids; a chapter may not list
+itself.
+.TP
+.BR data\-kernel\-symbol ", " data\-kernel\-file ", " data\-kernel\-version
+Optional kernel cross-reference metadata.
+.TP
+.B class="chapter\-description"
+Optional description element used in the table of contents.
+.PP
+An optional
+.B index.html
+provides the landing page body. Without it, the build generates an overview
+from the chapter list.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Runtime, I/O, configuration, validation, or lookup error.
+.TP
+.B 2
+Usage error: unknown option or command, or wrong number of arguments.
+.SH FILES
+.TP
+.I book/book.conf
+Default configuration file.
+.TP
+.I third_party/gumbo/
+Vendored Gumbo HTML5 parser, commit 6fd66040a8eecdb1359a6de221f3f9325cf52ba6,
+Apache-2.0.
+.TP
+.I output/index.html
+Generated landing page.
+.TP
+.I output/toc.html
+Generated standalone table of contents.
+.TP
+.I output/chapters/
+Generated chapter pages.
+.TP
+.I output/assets/css/main.css
+Generated screen and print stylesheet.
+.TP
+.I output/search-index.tsv
+Generated tab-separated search index.
+.SH EXAMPLES
+.PP
+Build and validate the configured book:
+.PP
+.RS
+.EX
+linuxbook \-\-config book/book.conf validate
+linuxbook \-\-config book/book.conf build
+.RE
+.EE
+.PP
+Search and render one chapter:
+.PP
+.RS
+.EX
+linuxbook search "memory management"
+linuxbook chapter memory
+.RE
+.EE
+.PP
+Inspect a kernel source tree:
+.PP
+.RS
+.EX
+linuxbook inspect\-file mm/slab.c
+linuxbook inspect\-symbol kmalloc
+.RE
+.EE
+.SH LIMITATIONS
+The kernel analyzer is lexical, not a compiler or preprocessor: it skips
+comments, literals, and most preprocessor lines, and recognizes macros,
+struct/union/enum tags, simple typedefs, and top-level function declarations
+and definitions. Search is prefix-based lexical matching over ASCII
+alphanumerics. Validation does not check external URLs, cross-file links,
+images, or heading hierarchy. The build emits one embedded stylesheet and
+does not copy additional asset directories or syntax-highlight code.
+.SH SEE ALSO
+.BR make (1)
+.PP
+The project
+.B README.md
+contains the complete architecture, configuration, authoring, testing, and
+index-format reference.
+.SH LICENSE
+Project code is MIT licensed. The vendored Gumbo parser is Apache-2.0.

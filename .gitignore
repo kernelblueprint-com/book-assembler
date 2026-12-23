@@ -1,0 +1,17 @@
+# Build products
+/build/*
+!/build/.gitkeep
+*.o
+*.d
+*.a
+
+# Generated book output
+/output/*
+!/output/.gitkeep
+
+# Editor and tool artifacts
+*.swp
+*.swo
+*~
+.compile_commands.json
+.cache/
